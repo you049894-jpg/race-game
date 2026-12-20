@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="theme-color" content="#070b16">
+  <link rel="manifest" href="./manifest.json">
+  <title>TOUGE COCKPIT — 横画面3D運転席オンラインレース</title>
+  <link rel="stylesheet" href="./style.css">
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js"
+      }
+    }
+  </script>
+  <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+</head>
+<body>
+  <!-- Full-viewport 3D canvas -->
+  <div id="scene-container"></div>
+
+  <!-- Projected floating rival player name tags -->
+  <div id="name-tags-layer"></div>
+
+  <!-- Portrait Orientation Guard (automatically shown on vertical phone screens) -->
+  <div id="portrait-guard" class="portrait-guard">
+    <div class="rotate-icon">📱</div>
+    <h2>スマホを横向きにしてください</h2>
+    <p>TOUGE COCKPIT は横画面（ランドスケープ）専用の<br>運転席マルチプレイレースゲームです。</p>
+    <button id="btn-dismiss-portrait" class="btn-ghost" type="button">このまま開く（PCテスト用）</button>
+  </div>
+
+  <!-- Active Race Cockpit HUD -->
+  <div id="race-hud" class="hidden">
+    <!-- Top Left: Compact Race Status -->
+    <div class="hud-top-left">
+      <div class="tl-row">
+        <div class="rank-wrap"><span class="rank-lbl">P</span><span id="hud-pos">1</span><span id="hud-total" class="rank-tot">/1</span></div>
+        <div id="hud-timer" class="timer-val">00:00.00</div>
+      </div>
+      <div class="prog-track"><div id="hud-progress-fill" class="prog-fill"></div></div>
+      <div class="tl-meta">
+        <span id="hud-course-name">AKINA DOWNHILL</span>
+        <span id="hud-progress-pct">0%</span>
+        <span id="hud-ping" class="ping-pill">SOLO</span>
+      </div>
+    </div>
+
+    <!-- Top Right: Compact Minimap & Quick Buttons -->
+    <div class="hud-top-right">
+      <canvas id="minimap-canvas" width="112" height="128"></canvas>
+      <div class="mini-btns">
+        <button id="btn-mirror-eco" class="mini-chip" type="button">鏡: HIGH</button>
+        <button id="btn-cam" class="mini-chip" type="button">視点</button>
+        <button id="btn-mute" class="mini-chip" type="button">🔊</button>
+        <button id="btn-reset" class="mini-chip" type="button">復帰</button>
+        <button id="btn-exit-race" class="mini-chip danger" type="button">MENU</button>
+      </div>
+    </div>
+
+    <!-- Center Alerts -->
+    <div id="countdown-overlay" class="countdown-text hidden">3</div>
+    <div id="sector-toast" class="sector-toast hidden"></div>
+    <div id="wrong-way-banner" class="wrong-way hidden">▲ 逆走注意 ▲</div>
+
+    <!-- Bottom Center: Slim Cockpit Digital Gauge & Callout Pills -->
+    <div class="hud-bottom-center">
+      <div class="callouts">
+        <span id="badge-nearmiss" class="pill nearmiss hidden">NEAR MISS BOOST!</span>
+        <span id="badge-drift" class="pill drift hidden">DRIFT</span>
+        <span id="badge-gutter" class="pill gutter hidden">溝落とし</span>
+      </div>
+      <div class="slim-cluster">
+        <button id="btn-shift-down" class="shift-btn hidden" type="button">−</button>
+        <button id="btn-tx-toggle" class="gear-pill" type="button" title="AT/MT 切替">
+          <span id="hud-gear">1</span>
+          <span id="hud-tx" class="tx-tag">AT</span>
+        </button>
+        <div class="speed-block">
+          <div class="rpm-bar-bg"><div id="hud-rpm-fill" class="rpm-bar-fill"></div></div>
+          <div class="speed-line">
+            <span id="hud-speed">0</span><span class="unit">KM/H</span>
+            <span id="hud-fps" class="fps-mini">60FPS</span>
+          </div>
+        </div>
+        <button id="btn-shift-up" class="shift-btn hidden" type="button">+</button>
+      </div>
+    </div>
+
+    <!-- Bottom Left: Brake & Accelerator Pedals (+ Handbrake) -->
+    <div class="controls-left">
+      <div class="left-aux-row">
+        <button id="btn-handbrake" class="handbrake-btn" type="button">SIDE</button>
+        <button id="btn-reverse" class="reverse-btn" type="button">BACK</button>
+      </div>
+      <div class="pedals-row">
+        <div id="pedal-brake" class="pedal brake" role="button" aria-label="ブレーキペダル">
+          <div id="pedal-brake-fill" class="pedal-fill brake-fill"></div>
+          <div class="pedal-ribs"></div>
+          <span class="pedal-label">BRAKE</span>
+        </div>
+        <div id="pedal-gas" class="pedal gas" role="button" aria-label="アクセルペダル">
+          <div id="pedal-gas-fill" class="pedal-fill gas-fill"></div>
+          <div class="pedal-ribs"></div>
+          <span class="pedal-label">GAS</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bottom Right: Realistic ±360° Interactive Steering Wheel -->
+    <div class="controls-right">
+      <div id="steering-deg-label" class="steer-deg">0°</div>
+      <div id="steering-wheel-pad" class="wheel-pad" role="slider" aria-label="ステアリングホイール">
+        <svg id="steering-wheel-svg" viewBox="0 0 200 200" width="100%" height="100%">
+          <!-- Outer leather grip ring -->
+          <circle cx="100" cy="100" r="82" fill="none" stroke="rgba(18,22,30,0.92)" stroke-width="20"/>
+          <circle cx="100" cy="100" r="82" fill="none" stroke="rgba(255,255,255,0.22)" stroke-width="2"/>
+          <circle cx="100" cy="100" r="72" fill="none" stroke="rgba(255,255,255,0.10)" stroke-width="1.5"/>
+          <!-- Iconic red top-center rally stripe (12 o'clock) -->
+          <rect x="93" y="8" width="14" height="22" rx="3" fill="#ef4444"/>
+          <!-- Subtle grip stitches -->
+          <path d="M 28 70 A 82 82 0 0 0 28 130" fill="none" stroke="rgba(245,158,11,0.45)" stroke-width="2.5" stroke-dasharray="4 4"/>
+          <path d="M 172 70 A 82 82 0 0 1 172 130" fill="none" stroke="rgba(245,158,11,0.45)" stroke-width="2.5" stroke-dasharray="4 4"/>
+          <!-- 3 brushed aluminum JDM spokes -->
+          <rect x="24" y="92" width="152" height="16" rx="4" fill="rgba(148,163,184,0.85)"/>
+          <rect x="92" y="100" width="16" height="76" rx="4" fill="rgba(148,163,184,0.85)"/>
+          <!-- Center horn pad -->
+          <circle cx="100" cy="100" r="24" fill="rgba(20,24,33,0.96)" stroke="rgba(255,255,255,0.28)" stroke-width="2"/>
+          <circle cx="100" cy="100" r="10" fill="none" stroke="#f59e0b" stroke-width="2"/>
+        </svg>
+      </div>
+    </div>
+  </div>
+
+  <!-- Landscape-Compact Title / Garage / Online Lobby Overlay -->
+  <div id="menu-overlay" class="overlay-backdrop">
+    <div class="menu-card">
+      <div class="brand-row">
+        <div>
+          <div class="brand-kicker">MOBILE COCKPIT • 3-MIRROR ONLINE RACING</div>
+          <h1 class="brand-title">TOUGE <span>COCKPIT</span></h1>
+        </div>
+        <div class="brand-right">
+          <input id="input-player-name" type="text" maxlength="16" placeholder="ドライバー名" autocomplete="off">
+          <div id="conn-badge" class="conn-badge offline">接続中</div>
+        </div>
+      </div>
+
+      <div id="course-selector" class="course-grid"></div>
+      <div id="car-selector" class="car-grid"></div>
+
+      <div id="lobby-home" class="action-buttons">
+        <button id="btn-solo" class="btn-primary" type="button">ソロ走行（運転席）</button>
+        <button id="btn-open-online" class="btn-secondary" type="button">オンライン対戦ロビー</button>
+      </div>
+
+      <div id="online-browser" class="online-panel hidden">
+        <div class="online-top">
+          <button id="btn-back-home" class="btn-ghost" type="button">← 戻る</button>
+          <span class="online-title">オンライン対戦（P2P直接通信）</span>
+          <span class="badge-pill ready">SERVER-FREE</span>
+        </div>
+        <div class="inline-forms">
+          <input id="input-room-name" type="text" maxlength="24" placeholder="ルーム名">
+          <button id="btn-create-room" class="btn-primary small" type="button">作成</button>
+          <input id="input-room-code" type="text" maxlength="4" placeholder="コード4文字" class="code-in">
+          <button id="btn-join-code" class="btn-secondary small" type="button">参加</button>
+        </div>
+        <div id="rooms-list" class="rooms-list">
+          <div class="empty-note">WebRTC P2P直接通信（サーバー不要・最大8人）：ルームを作成して招待URLまたは4文字コードを友達に共有してください。</div>
+        </div>
+      </div>
+
+      <div id="room-lobby" class="online-panel hidden">
+        <div class="online-top">
+          <button id="btn-leave-room" class="btn-ghost" type="button">← 退出</button>
+          <span id="lobby-room-name" class="online-title">ルーム</span>
+          <div class="code-actions">
+            <button id="btn-copy-code" class="btn-code" type="button">CODE: <span id="lobby-room-code">----</span></button>
+            <button id="btn-copy-invite" class="btn-ghost" type="button">招待URL</button>
+          </div>
+        </div>
+        <div class="lobby-course-bar">
+          <span class="lobby-course-label">コース:</span>
+          <div id="lobby-course-buttons" class="lobby-course-buttons"></div>
+        </div>
+        <div id="lobby-players" class="players-list"></div>
+        <div class="lobby-footer">
+          <button id="btn-toggle-ready" class="btn-secondary" type="button">準備完了</button>
+          <button id="btn-start-race" class="btn-primary" type="button">レース開始</button>
+        </div>
+      </div>
+
+      <div id="menu-error" class="error-toast hidden"></div>
+    </div>
+  </div>
+
+  <!-- Finish Results Overlay -->
+  <div id="results-overlay" class="overlay-backdrop hidden">
+    <div class="results-card">
+      <div id="results-kicker" class="results-kicker">FINISH</div>
+      <h2 class="results-title">RACE RESULTS</h2>
+      <div id="results-pb" class="pb-badge hidden">★ NEW PERSONAL BEST ★</div>
+      <table class="results-table">
+        <thead>
+          <tr><th>順位</th><th>ドライバー</th><th>車種</th><th>タイム</th><th>差</th></tr>
+        </thead>
+        <tbody id="results-tbody"></tbody>
+      </table>
+      <div class="results-actions">
+        <button id="btn-rematch" class="btn-primary" type="button">もう一度走る</button>
+        <button id="btn-results-menu" class="btn-secondary" type="button">メニューへ戻る</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./js/main.js"></script>
+</body>
+</html>
