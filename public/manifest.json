@@ -1,0 +1,10 @@
+{
+  "name": "TOUGE COCKPIT MOBILE",
+  "short_name": "TOUGE COCKPIT",
+  "description": "横画面・運転席視点（3面ライブミラー）・実車ハンドル挙動の3Dオンラインレースゲーム",
+  "start_url": "./",
+  "display": "fullscreen",
+  "orientation": "landscape",
+  "background_color": "#070b16",
+  "theme_color": "#070b16"
+}
