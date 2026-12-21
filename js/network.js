@@ -19,6 +19,20 @@ const DEFAULT_STUN_SERVERS = [
   { urls: 'stun:stun1.l.google.com:19302' },
   { urls: 'stun:stun2.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' },
+  { urls: 'stun:stun.relay.metered.ca:80' },
+];
+
+const DEFAULT_TURN_SERVERS = [
+  {
+    urls: [
+      'turn:global.relay.metered.ca:80',
+      'turn:global.relay.metered.ca:80?transport=tcp',
+      'turn:global.relay.metered.ca:443',
+      'turns:global.relay.metered.ca:443?transport=tcp',
+    ],
+    username: 'af24760d62a5dd0456f75dc7',
+    credential: '0I8Z2PGzmXZ95fs0',
+  },
 ];
 
 function loadCustomTurnServers() {
@@ -40,7 +54,7 @@ function buildPeerOptions() {
     pingInterval: 5000,
     config: {
       iceCandidatePoolSize: 6,
-      iceServers: [...DEFAULT_STUN_SERVERS, ...customTurn],
+      iceServers: [...DEFAULT_STUN_SERVERS, ...DEFAULT_TURN_SERVERS, ...customTurn],
     },
   };
 }
