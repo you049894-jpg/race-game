@@ -10,17 +10,65 @@
 const ROOM_PREFIX = 'tcm-room-v1-';
 const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const COUNTDOWN_SEC = 3;
+const STORAGE_KEY_TURN = 'touge_cockpit_turn_v1';
+const MAX_RECONNECT_ATTEMPTS = 5;
+const GUEST_CONNECT_TIMEOUT_MS = 10000;
 
-const PEER_OPTIONS = {
-  debug: 0,
-  config: {
-    iceServers: [
-      { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'stun:stun1.l.google.com:19302' },
-      { urls: 'stun:stun.cloudflare.com:3478' },
-    ],
-  },
-};
+const DEFAULT_STUN_SERVERS = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
+];
+
+function loadCustomTurnServers() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_TURN);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    const list = Array.isArray(parsed) ? parsed : [parsed];
+    return list.filter((s) => s && typeof s === 'object' && s.urls);
+  } catch {
+    return [];
+  }
+}
+
+function buildPeerOptions() {
+  const customTurn = loadCustomTurnServers();
+  return {
+    debug: 0,
+    pingInterval: 5000,
+    config: {
+      iceCandidatePoolSize: 6,
+      iceServers: [...DEFAULT_STUN_SERVERS, ...customTurn],
+    },
+  };
+}
+
+function formatPeerError(err, isHost, code = '') {
+  const type = err?.type || 'unknown';
+  switch (type) {
+    case 'unavailable-id':
+      return 'ルームコードが重複しました。もう一度「作成」を押してください。';
+    case 'peer-unavailable':
+      return code
+        ? `ルーム「${code}」が見つかりません。コードとホストの画面が開いているか確認してください。`
+        : '相手との接続が見つかりませんでした。';
+    case 'network':
+    case 'socket-error':
+    case 'socket-closed':
+      return '中継サーバーとの通信が切れました。Wi-Fiや電波を確認して再試行してください。';
+    case 'server-error':
+      return 'PeerJS中継サーバーが一時的に混雑しています。少し待ってから再試行してください。';
+    case 'webrtc':
+      return '直接通信(WebRTC)に失敗しました。同じWi-Fiにするか、TURN設定を試してください。';
+    case 'browser-incompatible':
+    case 'ssl-unavailable':
+      return 'このブラウザはP2P通信に未対応です。Safari または Chrome で開いてください。';
+    default:
+      return isHost ? `P2Pホスト接続エラー: ${type}` : `P2P接続エラー: ${type}`;
+  }
+}
 
 function lerp(a, b, t) {
   return a + (b - a) * t;
@@ -68,6 +116,67 @@ export class NetworkClient {
     this.pingTimer = null;
     this.staleCheckTimer = null;
     this.countdownTimer = null;
+    this._reconnectTimer = null;
+    this._hostRetryTimer = null;
+    this._guestConnectTimer = null;
+    this._reconnectAttempts = 0;
+    this._intentionallyClosing = false;
+
+    this._bindVisibilityReconnect();
+  }
+
+  _bindVisibilityReconnect() {
+    if (typeof document === 'undefined') return;
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'visible') return;
+      if (this._intentionallyClosing || !this.peer) return;
+      if (this.peer.disconnected && !this.peer.destroyed) {
+        this._scheduleReconnect(this.peer, this.role === 'host');
+      }
+    });
+  }
+
+  setTurnServers(servers) {
+    try {
+      if (!servers || (Array.isArray(servers) && servers.length === 0)) {
+        localStorage.removeItem(STORAGE_KEY_TURN);
+      } else {
+        localStorage.setItem(STORAGE_KEY_TURN, JSON.stringify(servers));
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  getTurnServers() {
+    return loadCustomTurnServers();
+  }
+
+  _scheduleReconnect(peer, isHost) {
+    if (this._intentionallyClosing || this.peer !== peer || peer.destroyed) return;
+    if (this._reconnectTimer) return;
+    if (this._reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+      this.connected = false;
+      this.handlers.onConnectionChange?.(false);
+      this.handlers.onError?.(
+        isHost
+          ? '中継サーバーへの再接続に失敗しました。ページを再読み込みしてルームを作成し直してください。'
+          : '中継サーバーへの再接続に失敗しました。もう一度参加してください。',
+      );
+      return;
+    }
+    this._reconnectAttempts += 1;
+    const delayMs = Math.min(12000, 1000 * Math.pow(2, this._reconnectAttempts - 1));
+    this.handlers.onConnectionChange?.(false);
+    this.handlers.onError?.(`通信が切れました。自動再接続中... (${this._reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})`);
+    this._reconnectTimer = setTimeout(() => {
+      this._reconnectTimer = null;
+      if (this._intentionallyClosing || this.peer !== peer || peer.destroyed) return;
+      try {
+        if (peer.disconnected) peer.reconnect();
+      } catch {}
+    }, delayMs);
   }
 
   connect(profile = null) {
@@ -89,11 +198,25 @@ export class NetworkClient {
   }
 
   _destroyPeer() {
+    this._intentionallyClosing = true;
     this._stopTimers();
+    if (this._reconnectTimer) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+    }
+    if (this._hostRetryTimer) {
+      clearTimeout(this._hostRetryTimer);
+      this._hostRetryTimer = null;
+    }
+    if (this._guestConnectTimer) {
+      clearTimeout(this._guestConnectTimer);
+      this._guestConnectTimer = null;
+    }
     if (this.countdownTimer) {
       clearTimeout(this.countdownTimer);
       this.countdownTimer = null;
     }
+    this._reconnectAttempts = 0;
     try { this.hostCtrlConn?.close(); } catch {}
     try { this.hostStateConn?.close(); } catch {}
     for (const entry of this.guestConns.values()) {
@@ -152,6 +275,7 @@ export class NetworkClient {
     }
 
     this._destroyPeer();
+    this._intentionallyClosing = false;
     this.role = 'host';
     const code = randomRoomCode();
     const peerId = ROOM_PREFIX + code;
@@ -159,10 +283,16 @@ export class NetworkClient {
       ? roomName.trim().slice(0, 24)
       : `${this.profile.name} のP2Pルーム`;
 
-    const peer = new window.Peer(peerId, PEER_OPTIONS);
+    const peer = new window.Peer(peerId, buildPeerOptions());
     this.peer = peer;
 
     peer.on('open', () => {
+      if (this.peer !== peer) return;
+      this._reconnectAttempts = 0;
+      if (this._reconnectTimer) {
+        clearTimeout(this._reconnectTimer);
+        this._reconnectTimer = null;
+      }
       this.myId = peerId;
       this.connected = true;
       this.handlers.onConnectionChange?.(true);
@@ -216,12 +346,30 @@ export class NetworkClient {
 
     peer.on('connection', (conn) => this._hostAttachConnection(conn));
 
+    peer.on('disconnected', () => {
+      this._scheduleReconnect(peer, true);
+    });
+
     peer.on('error', (err) => {
-      if (err && err.type === 'unavailable-id' && attempt < 3) {
+      if (this.peer !== peer) return;
+      const errType = err?.type || 'unknown';
+      if (errType === 'unavailable-id' && attempt < 5) {
         this.createRoom(roomName, profile, courseId, attempt + 1);
         return;
       }
-      this.handlers.onError?.(`P2Pホスト接続エラー: ${err?.type || 'unknown'}`);
+      const isTransient = ['network', 'server-error', 'socket-error', 'socket-closed'].includes(errType);
+      if (isTransient && !this.hostRoom && attempt < 3) {
+        const delayMs = 1500 * (attempt + 1);
+        this.handlers.onError?.(`ホスト接続を再試行中... (${attempt + 1}/3)`);
+        this._hostRetryTimer = setTimeout(() => {
+          this._hostRetryTimer = null;
+          if (!this._intentionallyClosing && this.peer === peer && !this.hostRoom) {
+            this.createRoom(roomName, profile, courseId, attempt + 1);
+          }
+        }, delayMs);
+        return;
+      }
+      this.handlers.onError?.(formatPeerError(err, true));
     });
 
     return true;
@@ -423,12 +571,19 @@ export class NetworkClient {
     }
 
     this._destroyPeer();
+    this._intentionallyClosing = false;
     this.role = 'guest';
     const hostPeerId = ROOM_PREFIX + cleanCode;
-    const peer = new window.Peer(undefined, PEER_OPTIONS);
+    const peer = new window.Peer(undefined, buildPeerOptions());
     this.peer = peer;
 
     peer.on('open', (myPeerId) => {
+      if (this.peer !== peer) return;
+      this._reconnectAttempts = 0;
+      if (this._reconnectTimer) {
+        clearTimeout(this._reconnectTimer);
+        this._reconnectTimer = null;
+      }
       this.myId = myPeerId;
       this.connected = true;
       this.handlers.onConnectionChange?.(true);
@@ -438,7 +593,21 @@ export class NetworkClient {
       this.hostCtrlConn = ctrlConn;
       this.hostStateConn = stateConn;
 
+      if (this._guestConnectTimer) clearTimeout(this._guestConnectTimer);
+      this._guestConnectTimer = setTimeout(() => {
+        this._guestConnectTimer = null;
+        if (this.peer === peer && this.role === 'guest' && !ctrlConn.open) {
+          this.handlers.onError?.('接続がタイムアウトしました。同じWi-Fiにするか、TURN設定を確認してください。');
+        }
+      }, GUEST_CONNECT_TIMEOUT_MS);
+
       ctrlConn.on('open', () => {
+        if (this._guestConnectTimer) {
+          clearTimeout(this._guestConnectTimer);
+          this._guestConnectTimer = null;
+        }
+        this.connected = true;
+        this.handlers.onConnectionChange?.(true);
         this._safeSend(ctrlConn, {
           type: 'join_req',
           name: this.profile.name,
@@ -446,6 +615,15 @@ export class NetworkClient {
           color: this.profile.color,
         });
         this._startGuestPing();
+      });
+
+      ctrlConn.on('error', (connErr) => {
+        if (this.peer !== peer) return;
+        this.handlers.onError?.(formatPeerError(connErr, false, cleanCode));
+      });
+
+      stateConn.on('error', () => {
+        // State channel gracefully falls back to reliable ctrl channel when unavailable.
       });
 
       ctrlConn.on('data', (msg) => {
@@ -482,12 +660,17 @@ export class NetworkClient {
       });
     });
 
+    peer.on('disconnected', () => {
+      this._scheduleReconnect(peer, false);
+    });
+
     peer.on('error', (err) => {
-      if (err && err.type === 'peer-unavailable') {
-        this.handlers.onError?.(`ルーム「${cleanCode}」が見つかりません。コードを確認してください。`);
-      } else {
-        this.handlers.onError?.(`P2P接続エラー: ${err?.type || 'unknown'}`);
+      if (this.peer !== peer) return;
+      if (this._guestConnectTimer) {
+        clearTimeout(this._guestConnectTimer);
+        this._guestConnectTimer = null;
       }
+      this.handlers.onError?.(formatPeerError(err, false, cleanCode));
     });
 
     return true;

@@ -733,8 +733,24 @@ button {
   font-weight: 900;
   font-style: italic;
   line-height: 1.05;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 .brand-title span { color: var(--red); }
+.brand-version {
+  font-size: 11px;
+  font-style: normal;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  color: var(--amber-bright);
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  border-radius: 99px;
+  padding: 1px 7px;
+  vertical-align: middle;
+}
 
 .brand-right {
   display: flex;
