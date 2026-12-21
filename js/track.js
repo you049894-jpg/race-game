@@ -12,6 +12,7 @@
  */
 
 import { buildResidentialScene } from './residential_builder.js';
+import { buildCircuitScene } from './circuit_builder.js';
 
 export const COURSE_SPECS = {
   akina: {
@@ -24,6 +25,7 @@ export const COURSE_SPECS = {
     hasCrossTraffic: false,
     hasGutter: true,
     isDaytime: false,
+    isFreeRoam: false,
     lengthLabel: '2.8 km',
     lanesLabel: '片側1車線',
     accent: '#f59e0b',
@@ -38,6 +40,7 @@ export const COURSE_SPECS = {
     hasCrossTraffic: true,
     hasGutter: false,
     isDaytime: false,
+    isFreeRoam: false,
     lengthLabel: '3.2 km',
     lanesLabel: '片側3車線',
     accent: '#38bdf8',
@@ -52,13 +55,35 @@ export const COURSE_SPECS = {
     hasCrossTraffic: true,
     hasGutter: false,
     isDaytime: true,
+    isFreeRoam: false,
     lengthLabel: '3.2 km',
     lanesLabel: '片側3車線',
     accent: '#22c55e',
   },
+  free_circuit: {
+    id: 'free_circuit',
+    name: 'フリーサーキット',
+    shortTitle: 'FREE CIRCUIT',
+    subtitle: '昼 / 広大な敷地 / コース外も自由走行',
+    roadWidth: 18.0,
+    hasTraffic: false,
+    hasCrossTraffic: false,
+    hasGutter: false,
+    isDaytime: true,
+    isFreeRoam: true,
+    isClosedLoop: true,
+    lengthLabel: 'FREE',
+    lanesLabel: '自由走行',
+    accent: '#facc15',
+  },
 };
 
-export const COURSE_LIST = [COURSE_SPECS.akina, COURSE_SPECS.residential, COURSE_SPECS.day_city];
+export const COURSE_LIST = [
+  COURSE_SPECS.akina,
+  COURSE_SPECS.residential,
+  COURSE_SPECS.day_city,
+  COURSE_SPECS.free_circuit,
+];
 
 export const CAR_SPECS = {
   trueno86: {
@@ -336,6 +361,56 @@ export const DAY_CITY_CONTROL_POINTS = [
   [64, 0, -1960],
 ];
 
+/**
+ * Vast Free-Roam Kart Circuit Layout (closed loop, y = 0).
+ * Modeled closely after the uploaded kart circuit diagram:
+ *   - Home straight at bottom (Z = +158) going LEFT (-X) through the yellow start gantry
+ *   - Big left-end sweeper (X ~ -340) heading NORTH (-Z)
+ *   - Top-left flowing S-bends (dip down, rise up)
+ *   - Infield hairpin swinging back LEFT then diving into middle straight
+ *   - Right-side technical "A" corner S-curves
+ *   - Right-end wide U-turn (X ~ +340) returning onto the home straight!
+ */
+export const FREE_CIRCUIT_CONTROL_POINTS = [
+  // Home straight (heading LEFT along -X)
+  [160, 0, 158],
+  [40, 0, 158],
+  [-80, 0, 158],
+  [-210, 0, 158],
+  // Turn 1 (Left sweeper -> NORTH)
+  [-305, 0, 146],
+  [-350, 0, 92],
+  [-352, 0, -10],
+  [-340, 0, -105],
+  // Top-left S-curves
+  [-282, 0, -138],
+  [-212, 0, -116],
+  [-155, 0, -134],
+  [-95, 0, -142],
+  [-56, 0, -108],
+  // Infield hairpin heading back LEFT then swinging down
+  [-110, 0, -68],
+  [-205, 0, -48],
+  [-275, 0, -28],
+  [-286, 0, 22],
+  [-235, 0, 56],
+  // Long middle straight heading RIGHT (+X) toward the "A" corner
+  [-120, 0, 48],
+  [-10, 0, 26],
+  [55, 0, -15],
+  // Technical "A" corner S-bend (middle-right)
+  [85, 0, -82],
+  [145, 0, -108],
+  [190, 0, -70],
+  [230, 0, -96],
+  [298, 0, -108],
+  // Right-end big sweeping U-turn back to home straight
+  [352, 0, -65],
+  [355, 0, 32],
+  [322, 0, 118],
+  [255, 0, 154],
+];
+
 // Standalone Catmull-Rom interpolation so TougeTrack works cleanly even without Three.js (for verification scripts).
 function catmullRomVec3(p0, p1, p2, p3, t) {
   const t2 = t * t;
@@ -347,9 +422,24 @@ function catmullRomVec3(p0, p1, p2, p3, t) {
   };
 }
 
-function sampleRawSpline(points, subdivisionsPerSeg = 40) {
+function sampleRawSpline(points, subdivisionsPerSeg = 40, closed = false) {
   const n = points.length;
   const raw = [];
+  if (closed) {
+    for (let i = 0; i < n; i++) {
+      const p0 = points[(i - 1 + n) % n];
+      const p1 = points[i];
+      const p2 = points[(i + 1) % n];
+      const p3 = points[(i + 2) % n];
+      for (let j = 0; j < subdivisionsPerSeg; j++) {
+        const t = j / subdivisionsPerSeg;
+        raw.push(catmullRomVec3(p0, p1, p2, p3, t));
+      }
+    }
+    // Close exact loop seam
+    raw.push({ ...raw[0] });
+    return raw;
+  }
   for (let i = 0; i < n - 1; i++) {
     const p0 = points[Math.max(0, i - 1)];
     const p1 = points[i];
@@ -387,11 +477,16 @@ export class TougeTrack {
     this.hasCrossTraffic = Boolean(this.courseSpec.hasCrossTraffic);
     this.hasGutter = this.courseSpec.hasGutter;
     this.isDaytime = Boolean(this.courseSpec.isDaytime);
+    this.isFreeRoam = Boolean(this.courseSpec.isFreeRoam);
+    this.isClosedLoop = Boolean(this.courseSpec.isClosedLoop);
+    this.freeRoamBounds = this.isFreeRoam
+      ? { minX: -505, maxX: 505, minZ: -325, maxZ: 325 }
+      : null;
     this.gutterInner = 3.7;
     this.gutterOuter = 5.15;
     this.sectorRatios = [0.33, 0.66];
     this.finishS = 0;
-    this.startS = 54;
+    this.startS = this.isFreeRoam ? 210 : 54;
     this.samples = [];
     this.intersections = [];
     this.turnCorners = [];
@@ -400,13 +495,15 @@ export class TougeTrack {
   }
 
   _buildSamples() {
-    const srcPoints = this.courseId === 'day_city'
-      ? DAY_CITY_CONTROL_POINTS
-      : this.courseId === 'residential'
-        ? RESIDENTIAL_CONTROL_POINTS
-        : TRACK_CONTROL_POINTS;
+    const srcPoints = this.courseId === 'free_circuit'
+      ? FREE_CIRCUIT_CONTROL_POINTS
+      : this.courseId === 'day_city'
+        ? DAY_CITY_CONTROL_POINTS
+        : this.courseId === 'residential'
+          ? RESIDENTIAL_CONTROL_POINTS
+          : TRACK_CONTROL_POINTS;
     const ctrl = srcPoints.map(([x, y, z]) => ({ x, y, z }));
-    const raw = sampleRawSpline(ctrl, 42);
+    const raw = sampleRawSpline(ctrl, 42, this.isClosedLoop);
 
     // Build cumulative arc length table.
     const cumLen = [0];
@@ -962,6 +1059,9 @@ export class TougeTrack {
   }
 
   buildSceneObjects(THREE) {
+    if (this.courseId === 'free_circuit') {
+      return buildCircuitScene(THREE, this);
+    }
     if (this.courseId === 'residential' || this.courseId === 'day_city') {
       return buildResidentialScene(THREE, this);
     }

@@ -186,18 +186,26 @@ export class CarPhysics {
     }
 
     if (hitAny) {
-      // Never let a rival shove the player outside guardrails/curbs
-      const post = this.track.query({ x: this.x, z: this.z }, this.trackSample ? this.trackSample.index : -1);
-      const maxLat = this.track.halfWidth - 0.96;
-      if (Math.abs(post.lateral) > maxLat) {
-        const sign = Math.sign(post.lateral);
-        const pen = Math.abs(post.lateral) - maxLat;
-        this.x -= post.right.x * sign * pen;
-        this.z -= post.right.z * sign * pen;
-        post.lateral = sign * maxLat;
+      if (this.track.isFreeRoam && this.track.freeRoamBounds) {
+        const b = this.track.freeRoamBounds;
+        this.x = clamp(this.x, b.minX, b.maxX);
+        this.z = clamp(this.z, b.minZ, b.maxZ);
+        this.y = 0;
+        this.trackSample = this.track.query({ x: this.x, z: this.z }, this.trackSample ? this.trackSample.index : -1);
+      } else {
+        // Never let a rival shove the player outside guardrails/curbs
+        const post = this.track.query({ x: this.x, z: this.z }, this.trackSample ? this.trackSample.index : -1);
+        const maxLat = this.track.halfWidth - 0.96;
+        if (Math.abs(post.lateral) > maxLat) {
+          const sign = Math.sign(post.lateral);
+          const pen = Math.abs(post.lateral) - maxLat;
+          this.x -= post.right.x * sign * pen;
+          this.z -= post.right.z * sign * pen;
+          post.lateral = sign * maxLat;
+        }
+        this.trackSample = post;
+        this.y = post.height;
       }
-      this.trackSample = post;
-      this.y = post.height;
       this.speedMs = Math.hypot(this.vx, this.vz);
       this.speedKmh = this.speedMs * 3.6;
 
@@ -661,85 +669,147 @@ export class CarPhysics {
       return;
     }
 
-    // Re-query track for height & guardrail grinding / easy unsticking.
+    // Re-query track for height & boundary collision.
     const post = this.track.query({ x: this.x, z: this.z }, sample.index);
-    const maxLat = this.track.halfWidth - 0.96;
 
-    if (Math.abs(post.lateral) > maxLat) {
-      const sign = Math.sign(post.lateral);
-      const pen = Math.abs(post.lateral) - maxLat;
-      this.x -= post.right.x * sign * pen;
-      this.z -= post.right.z * sign * pen;
+    if (this.track.isFreeRoam && this.track.freeRoamBounds) {
+      // Vast Free-Roam Circuit: drive ANYWHERE inside outer concrete walls (ignore white lines/curbs!)
+      const b = this.track.freeRoamBounds;
+      let hitWall = false;
+      let impactStrength = 0;
+      let ix = this.x;
+      let iz = this.z;
 
-      const rft = post.flatTangent || post.tangent;
-      const vt0 = this.vx * rft.x + this.vz * rft.z;
-      const vn = this.vx * post.right.x + this.vz * post.right.z;
-
-      if (vn * sign > 0) {
-        const impactStrength = Math.abs(vn);
-        // Smooth dt-scaled rail-scrape friction so the car grinds forward along the guardrail instead of sticking!
-        let vt = vt0 * Math.pow(0.62, dt);
-        if (impactStrength > 5.0) {
-          // Modest one-time scrub only on sharp oblique impacts
-          vt *= clamp(1.0 - (impactStrength - 5.0) * 0.015, 0.86, 1.0);
+      if (this.x < b.minX) {
+        this.x = b.minX;
+        if (this.vx < 0) {
+          impactStrength = Math.max(impactStrength, Math.abs(this.vx));
+          this.vx = Math.min(0.95, 0.45 + Math.abs(this.vx) * 0.05);
+          this.vz *= Math.pow(0.62, dt);
+          this.yawRate *= 0.6;
+          hitWall = true;
+          ix = b.minX - 0.85;
         }
-        // Gentle inward separation avoids wall-bouncing traps
-        const vnOut = -sign * Math.min(0.95, 0.45 + impactStrength * 0.05);
-        this.vx = rft.x * vt + post.right.x * vnOut;
-        this.vz = rft.z * vt + post.right.z * vnOut;
-        this.yawRate *= 0.6;
-
-        if (impactStrength > 1.8) {
-          events.wallImpact = Math.max(events.wallImpact, clamp(impactStrength / 14, 0.18, 1.0));
-          events.impactPos = {
-            x: this.x + post.right.x * sign * 0.85,
-            y: post.height + 0.55,
-            z: this.z + post.right.z * sign * 0.85,
-          };
-          this.wallImpact = events.wallImpact;
-          this.lastImpactPos = events.impactPos;
-        } else if (Math.abs(vt) > 7.5) {
-          // Continuous subtle grind sparks while sliding fast along the rail
-          events.wallImpact = Math.max(events.wallImpact, 0.22);
-          events.impactPos = {
-            x: this.x + post.right.x * sign * 0.85,
-            y: post.height + 0.55,
-            z: this.z + post.right.z * sign * 0.85,
-          };
+      } else if (this.x > b.maxX) {
+        this.x = b.maxX;
+        if (this.vx > 0) {
+          impactStrength = Math.max(impactStrength, Math.abs(this.vx));
+          this.vx = -Math.min(0.95, 0.45 + Math.abs(this.vx) * 0.05);
+          this.vz *= Math.pow(0.62, dt);
+          this.yawRate *= 0.6;
+          hitWall = true;
+          ix = b.maxX + 0.85;
         }
       }
 
-      // Rail Self-Alignment: smoothly guide nose along the guardrail so you never get wedged nose-first
-      const noseIntoWall = (nSin * post.right.x + nCos * post.right.z) * sign > 0.04;
-      const vtNow = this.vx * rft.x + this.vz * rft.z;
-      if (noseIntoWall && (effThrottle > 0.1 || Math.abs(vtNow) > 2.0)) {
-        let dYaw = post.yaw - this.yaw;
-        while (dYaw > Math.PI) dYaw -= Math.PI * 2;
-        while (dYaw < -Math.PI) dYaw += Math.PI * 2;
-        const alignRate = 1.8 + Math.min(3.4, Math.abs(vtNow) * 0.16);
-        this.yaw += dYaw * Math.min(1, alignRate * dt);
-        this.yawRate *= 0.6;
+      if (this.z < b.minZ) {
+        this.z = b.minZ;
+        if (this.vz < 0) {
+          impactStrength = Math.max(impactStrength, Math.abs(this.vz));
+          this.vz = Math.min(0.95, 0.45 + Math.abs(this.vz) * 0.05);
+          this.vx *= Math.pow(0.62, dt);
+          this.yawRate *= 0.6;
+          hitWall = true;
+          iz = b.minZ - 0.85;
+        }
+      } else if (this.z > b.maxZ) {
+        this.z = b.maxZ;
+        if (this.vz > 0) {
+          impactStrength = Math.max(impactStrength, Math.abs(this.vz));
+          this.vz = -Math.min(0.95, 0.45 + Math.abs(this.vz) * 0.05);
+          this.vx *= Math.pow(0.62, dt);
+          this.yawRate *= 0.6;
+          hitWall = true;
+          iz = b.maxZ + 0.85;
+        }
       }
 
-      post.lateral = sign * maxLat;
-    }
-
-    // Easy Unstick Assist: steering away from the rail at low speed smoothly peels the car free
-    if (
-      Math.abs(post.lateral) >= maxLat - 0.14
-      && speed < 4.5
-      && (effThrottle > 0.1 || reverseBtn)
-    ) {
-      const sign = Math.sign(post.lateral);
-      if (this.steerAngle * sign > 0.05) {
-        this.x -= post.right.x * sign * 1.4 * dt;
-        this.z -= post.right.z * sign * 1.4 * dt;
-        this.yaw += this.steerAngle * 1.6 * dt;
+      if (hitWall && impactStrength > 1.8) {
+        events.wallImpact = Math.max(events.wallImpact, clamp(impactStrength / 14, 0.18, 1.0));
+        events.impactPos = { x: ix, y: 0.55, z: iz };
       }
-    }
 
-    this.trackSample = post;
-    this.y = post.height;
+      this.trackSample = post;
+      this.y = 0;
+    } else {
+      const maxLat = this.track.halfWidth - 0.96;
+
+      if (Math.abs(post.lateral) > maxLat) {
+        const sign = Math.sign(post.lateral);
+        const pen = Math.abs(post.lateral) - maxLat;
+        this.x -= post.right.x * sign * pen;
+        this.z -= post.right.z * sign * pen;
+
+        const rft = post.flatTangent || post.tangent;
+        const vt0 = this.vx * rft.x + this.vz * rft.z;
+        const vn = this.vx * post.right.x + this.vz * post.right.z;
+
+        if (vn * sign > 0) {
+          const impactStrength = Math.abs(vn);
+          // Smooth dt-scaled rail-scrape friction so the car grinds forward along the guardrail instead of sticking!
+          let vt = vt0 * Math.pow(0.62, dt);
+          if (impactStrength > 5.0) {
+            // Modest one-time scrub only on sharp oblique impacts
+            vt *= clamp(1.0 - (impactStrength - 5.0) * 0.015, 0.86, 1.0);
+          }
+          // Gentle inward separation avoids wall-bouncing traps
+          const vnOut = -sign * Math.min(0.95, 0.45 + impactStrength * 0.05);
+          this.vx = rft.x * vt + post.right.x * vnOut;
+          this.vz = rft.z * vt + post.right.z * vnOut;
+          this.yawRate *= 0.6;
+
+          if (impactStrength > 1.8) {
+            events.wallImpact = Math.max(events.wallImpact, clamp(impactStrength / 14, 0.18, 1.0));
+            events.impactPos = {
+              x: this.x + post.right.x * sign * 0.85,
+              y: post.height + 0.55,
+              z: this.z + post.right.z * sign * 0.85,
+            };
+            this.wallImpact = events.wallImpact;
+            this.lastImpactPos = events.impactPos;
+          } else if (Math.abs(vt) > 7.5) {
+            // Continuous subtle grind sparks while sliding fast along the rail
+            events.wallImpact = Math.max(events.wallImpact, 0.22);
+            events.impactPos = {
+              x: this.x + post.right.x * sign * 0.85,
+              y: post.height + 0.55,
+              z: this.z + post.right.z * sign * 0.85,
+            };
+          }
+        }
+
+        // Rail Self-Alignment: smoothly guide nose along the guardrail so you never get wedged nose-first
+        const noseIntoWall = (nSin * post.right.x + nCos * post.right.z) * sign > 0.04;
+        const vtNow = this.vx * rft.x + this.vz * rft.z;
+        if (noseIntoWall && (effThrottle > 0.1 || Math.abs(vtNow) > 2.0)) {
+          let dYaw = post.yaw - this.yaw;
+          while (dYaw > Math.PI) dYaw -= Math.PI * 2;
+          while (dYaw < -Math.PI) dYaw += Math.PI * 2;
+          const alignRate = 1.8 + Math.min(3.4, Math.abs(vtNow) * 0.16);
+          this.yaw += dYaw * Math.min(1, alignRate * dt);
+          this.yawRate *= 0.6;
+        }
+
+        post.lateral = sign * maxLat;
+      }
+
+      // Easy Unstick Assist: steering away from the rail at low speed smoothly peels the car free
+      if (
+        Math.abs(post.lateral) >= maxLat - 0.14
+        && speed < 4.5
+        && (effThrottle > 0.1 || reverseBtn)
+      ) {
+        const sign = Math.sign(post.lateral);
+        if (this.steerAngle * sign > 0.05) {
+          this.x -= post.right.x * sign * 1.4 * dt;
+          this.z -= post.right.z * sign * 1.4 * dt;
+          this.yaw += this.steerAngle * 1.6 * dt;
+        }
+      }
+
+      this.trackSample = post;
+      this.y = post.height;
+    }
 
     // Telemetry & feel metrics.
     this.forwardSpeed = newVFwd;
@@ -763,24 +833,26 @@ export class CarPhysics {
     this.pitch += (targetPitch - this.pitch) * clamp(dt * 10, 0, 1);
     this.roll += (targetRoll - this.roll) * clamp(dt * 10, 0, 1);
 
-    // Wrong-way detection.
+    // Wrong-way detection (disabled in Free-Roam Circuit so players can drive any direction freely!).
     const headingDot = nSin * post.tangent.x + nCos * post.tangent.z;
-    this.wrongWay = this.speedKmh > 12 && headingDot < -0.35;
+    this.wrongWay = !this.track.isFreeRoam && this.speedKmh > 12 && headingDot < -0.35;
 
     // Progress, sectors & finish line detection.
     this.progress = post.progress;
     if (timingActive && !this.finished) {
       this.lapTime += dt;
-      for (let i = 0; i < this.track.sectorRatios.length; i++) {
-        if (this.sectorTimes[i] === null && this.progress >= this.track.sectorRatios[i]) {
-          this.sectorTimes[i] = this.lapTime;
-          events.sectorReached = i;
+      if (!this.track.isFreeRoam) {
+        for (let i = 0; i < this.track.sectorRatios.length; i++) {
+          if (this.sectorTimes[i] === null && this.progress >= this.track.sectorRatios[i]) {
+            this.sectorTimes[i] = this.lapTime;
+            events.sectorReached = i;
+          }
         }
-      }
-      if (post.s >= this.track.finishS) {
-        this.finished = true;
-        this.finishTime = this.lapTime;
-        events.justFinished = true;
+        if (post.s >= this.track.finishS) {
+          this.finished = true;
+          this.finishTime = this.lapTime;
+          events.justFinished = true;
+        }
       }
     }
   }

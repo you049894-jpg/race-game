@@ -298,7 +298,7 @@ export class HUD {
       const row = document.createElement('div');
       row.className = 'room-item';
       const courseName = courseSpecs[r.courseId]?.name
-        || (r.courseId === 'day_city' ? '昼の住宅街' : r.courseId === 'residential' ? '夜の住宅街' : '秋名ダウンヒル');
+        || (r.courseId === 'free_circuit' ? 'フリーサーキット' : r.courseId === 'day_city' ? '昼の住宅街' : r.courseId === 'residential' ? '夜の住宅街' : '秋名ダウンヒル');
       const canJoin = r.status === 'lobby' && r.count < r.maxPlayers;
       row.innerHTML = `
         <div><strong>${escapeHtml(r.name)}</strong> <span class="badge-pill host">${escapeHtml(r.code)}</span>
