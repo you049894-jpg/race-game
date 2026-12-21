@@ -249,7 +249,7 @@ export class CarPhysics {
     this.latAccel = 0;
     this.accum = 0;
     this.trackSample = this.track.query({ x: this.x, z: this.z }, grid.sampleIndex);
-    this.progress = this.trackSample.progress;
+    this.progress = (this.track.isClosedLoop && !this.track.isFreeRoam) ? 0 : this.trackSample.progress;
     this.lapTime = 0;
     this.sectorTimes = [null, null];
     this.finished = false;
@@ -258,7 +258,15 @@ export class CarPhysics {
     this.wallImpact = 0;
     this.lastImpactPos = null;
     this.boostTimer = 0;
-    this.brakeHoldTimer = 0;
+    this.clutch = 0;
+    this.prevClutchEngage = 1;
+    this.clutchKickTimer = 0;
+    this.clutchWarningTimer = 0;
+    this.currentLap = 1;
+    this.totalLaps = this.track.totalLaps || 1;
+    this.lapCheckpoint = 0;
+    this.lapTimes = [];
+    this.currentLapStart = 0;
   }
 
   triggerNearMissBoost() {
@@ -306,38 +314,85 @@ export class CarPhysics {
     this.latAccel = 0;
     this.wrongWay = false;
     this.boostTimer = 0;
-    this.brakeHoldTimer = 0;
+    this.clutch = 0;
+    this.prevClutchEngage = 1;
+    this.clutchKickTimer = 0;
+    this.clutchWarningTimer = 0;
     this.trackSample = this.track.query({ x: this.x, z: this.z }, sp.index);
   }
 
   /**
    * Step simulation by dt seconds.
-   * Returns events: { wallImpact, impactPos, sectorReached, justFinished }
+   * Returns events: { wallImpact, impactPos, sectorReached, lapCompleted, justFinished, shiftResult }
    */
   step(dt, input, options = {}) {
     const clampedDt = Math.min(dt, 0.05);
     const locked = Boolean(options.locked);
     const timingActive = Boolean(options.timingActive);
+    const autoTx = input.autoTransmission !== false;
+    const clutchIn = clamp(input.clutch || 0, 0, 1);
 
     const events = {
       wallImpact: 0,
       impactPos: null,
       sectorReached: -1,
+      lapCompleted: 0,
       justFinished: false,
+      shiftResult: null,
     };
 
-    // Handle one-shot manual shift requests outside fixed substep.
-    if (!input.autoTransmission && !locked) {
-      if (input.shiftUp && this.gear < this.spec.gearRatios.length) {
-        this.gear = this.gear === -1 ? 1 : this.gear + 1;
-        this.shiftCooldown = 0.16;
-      } else if (input.shiftDown && this.gear > -1) {
-        if (this.gear === 1 && this.forwardSpeed < 2.0) {
-          this.gear = -1;
-        } else if (this.gear > 1) {
-          this.gear -= 1;
+    // Never leave AT stuck in Neutral when switching from MT -> AT
+    if (autoTx && this.gear === 0) {
+      this.gear = 1;
+    }
+
+    // Handle one-shot manual shift requests (H-pattern targetGear or Q/E fallback) outside fixed substep.
+    if (!autoTx && !locked) {
+      if (input.targetGear !== null && input.targetGear !== undefined) {
+        const req = clamp(Math.round(input.targetGear), -1, this.spec.gearRatios.length);
+        if (req !== this.gear) {
+          if (req === 0) {
+            this.gear = 0;
+            this.shiftCooldown = 0.08;
+            events.shiftResult = 'ok';
+          } else if (clutchIn > 0.30) {
+            if (req === -1 && this.forwardSpeed > 2.5) {
+              events.shiftResult = 'too_fast_rev';
+            } else {
+              this.gear = req;
+              this.shiftCooldown = 0.10;
+              events.shiftResult = 'ok';
+            }
+          } else {
+            this.clutchWarningTimer = 1.25;
+            events.shiftResult = 'need_clutch';
+          }
         }
-        this.shiftCooldown = 0.16;
+      } else if (input.shiftUp || input.shiftDown) {
+        if (clutchIn > 0.30) {
+          if (input.shiftUp && this.gear < this.spec.gearRatios.length) {
+            this.gear = this.gear <= 0 ? 1 : this.gear + 1;
+            this.shiftCooldown = 0.12;
+            events.shiftResult = 'ok';
+          } else if (input.shiftDown && this.gear > -1) {
+            if (this.gear > 1) {
+              this.gear -= 1;
+              this.shiftCooldown = 0.12;
+              events.shiftResult = 'ok';
+            } else if (this.gear === 1 && this.forwardSpeed < 2.2) {
+              this.gear = -1;
+              this.shiftCooldown = 0.12;
+              events.shiftResult = 'ok';
+            } else if (this.gear === 0) {
+              this.gear = 1;
+              this.shiftCooldown = 0.12;
+              events.shiftResult = 'ok';
+            }
+          }
+        } else {
+          this.clutchWarningTimer = 1.25;
+          events.shiftResult = 'need_clutch';
+        }
       }
     }
 
@@ -362,8 +417,13 @@ export class CarPhysics {
     const handbrake = Boolean(input.handbrake);
     const reverseBtn = Boolean(input.reverseBtn);
     const autoTx = input.autoTransmission !== false;
+    const clutchInput = autoTx ? 0 : clamp(input.clutch || 0, 0, 1);
+    const clutchEngage = autoTx ? 1.0 : clamp(1 - (clutchInput - 0.12) / 0.68, 0, 1);
+    this.clutch = clutchInput;
 
     this.shiftCooldown = Math.max(0, this.shiftCooldown - dt);
+    this.clutchWarningTimer = Math.max(0, this.clutchWarningTimer - dt);
+    this.clutchKickTimer = Math.max(0, this.clutchKickTimer - dt);
 
     // Locked on starting grid during countdown — allow free revving & dry steering!
     if (locked) {
@@ -447,62 +507,79 @@ export class CarPhysics {
     this.steerInputSmoothed = shaped;
     this.steerAngle = shaped * maxAngleNow;
 
-    // Determine effective throttle/brake/reverse intent (1-button BACK + brake-hold fallback).
+    // Determine effective throttle/brake/reverse intent.
+    // Holding Brake strictly brakes & holds the car stopped (NEVER shifts into Reverse!).
     let effThrottle = throttle;
     let effBrake = brakeInput;
-    if (reverseBtn) {
-      this.brakeHoldTimer = 0;
-      if (vFwd > 0.6) {
-        // Braking smoothly before engaging Reverse
-        effThrottle = 0;
-        effBrake = 1.0;
-      } else {
-        this.gear = -1;
-        effThrottle = 0.85;
-        effBrake = 0;
-      }
-    } else if (autoTx) {
-      if (this.gear === -1) {
-        if (throttle > 0.08 && vFwd > -2.5) {
-          this.gear = 1;
-          effThrottle = throttle;
-          effBrake = 0;
-          this.brakeHoldTimer = 0;
-        } else if (brakeInput > 0.1 && vFwd < 1.5) {
-          effThrottle = brakeInput;
-          effBrake = throttle;
-          this.brakeHoldTimer = 0;
-        }
-      } else if (brakeInput > 0.15 && vFwd < 0.5 && throttle < 0.1) {
-        // Hold brake 0.65s while stopped before shifting into Reverse so brake cleanly stops AT creep!
-        this.brakeHoldTimer += dt;
-        if (this.brakeHoldTimer >= 0.65 && Math.abs(vFwd) < 0.25) {
+    if (autoTx) {
+      if (reverseBtn) {
+        if (vFwd > 0.6) {
+          // Brake smoothly before engaging Reverse
+          effThrottle = 0;
+          effBrake = 1.0;
+        } else {
           this.gear = -1;
-          effThrottle = brakeInput;
+          effThrottle = 0.85;
           effBrake = 0;
-          this.brakeHoldTimer = 0;
         }
-      } else {
-        this.brakeHoldTimer = 0;
+      } else if (this.gear === -1) {
+        if (throttle > 0.03) {
+          // Immediately return to Drive (1st) when Gas is pressed at ANY reverse speed!
+          this.gear = 1;
+          if (vFwd < -0.4) {
+            effThrottle = 0;
+            effBrake = 1.0;
+          } else {
+            effThrottle = throttle;
+            effBrake = 0;
+          }
+        } else {
+          // Releasing BACK smoothly slows down and auto-returns to Drive (1st)
+          effThrottle = 0;
+          effBrake = Math.max(brakeInput, vFwd < -0.1 ? 0.55 : 0);
+          if (vFwd > -0.35) {
+            this.gear = 1;
+          }
+        }
       }
-    } else {
-      this.brakeHoldTimer = 0;
     }
 
     this.braking = (effBrake > 0.12 && vFwd > 0.6) || handbrake;
     this.handbraking = handbrake;
 
-    // Gear ratio & RPM calculation.
+    // Gear ratio & RPM calculation (supports MT Neutral & Clutch free-revving).
     const gearRatio = this.gear === -1
       ? -3.45
-      : spec.gearRatios[clamp(this.gear - 1, 0, spec.gearRatios.length - 1)];
+      : this.gear === 0
+        ? 0
+        : spec.gearRatios[clamp(this.gear - 1, 0, spec.gearRatios.length - 1)];
     const wheelOmega = vFwd / spec.wheelRadius;
     const coupledRpm = Math.abs(wheelOmega * gearRatio * spec.finalDrive) * (60 / (Math.PI * 2));
-    const targetRpm = Math.max(
-      spec.idleRpm + effThrottle * 850,
-      Math.min(spec.redlineRpm * 1.03, coupledRpm + effThrottle * 240),
-    );
+    const freeRevRpm = spec.idleRpm + (spec.redlineRpm * 0.96 - spec.idleRpm) * effThrottle;
+    let targetRpm;
+    if (this.gear === 0 || clutchEngage < 0.05) {
+      targetRpm = freeRevRpm;
+    } else {
+      const coupledTarget = Math.max(
+        spec.idleRpm + effThrottle * 750,
+        Math.min(spec.redlineRpm * 1.03, coupledRpm + effThrottle * 240),
+      );
+      targetRpm = freeRevRpm * (1 - clutchEngage) + coupledTarget * clutchEngage;
+    }
     this.rpm += (targetRpm - this.rpm) * clamp(dt * 14, 0, 1);
+
+    // Authentic Initial D Clutch-Kick drift initiation
+    if (
+      !autoTx
+      && (clutchEngage - this.prevClutchEngage) > 0.25
+      && this.rpm > spec.redlineRpm * 0.62
+      && effThrottle > 0.45
+      && speed > 5
+      && this.gear >= 1
+    ) {
+      this.clutchKickTimer = 0.35;
+    }
+    this.prevClutchEngage = clutchEngage;
 
     // Automatic transmission shifting with hysteresis.
     if (autoTx && this.gear >= 1 && this.shiftCooldown <= 0) {
@@ -522,33 +599,40 @@ export class CarPhysics {
     const shiftCut = this.shiftCooldown > 0.12 ? 0.25 : 1.0;
 
     let driveForce = 0;
-    if (this.gear !== 0 && effThrottle > 0.01) {
+    if (this.gear !== 0 && clutchEngage >= 0.05 && effThrottle > 0.01) {
       const wheelTorque = spec.peakTorque * torqueMult * gearRatio * spec.finalDrive * 0.90;
-      driveForce = (wheelTorque / spec.wheelRadius) * effThrottle * redlineCut * shiftCut;
+      driveForce = (wheelTorque / spec.wheelRadius) * effThrottle * redlineCut * shiftCut * clutchEngage;
       // Scale reverse force down cleanly
       if (this.gear === -1) driveForce = clamp(driveForce, -6200, 0);
     }
 
     if (this.boostTimer > 0) {
       this.boostTimer = Math.max(0, this.boostTimer - dt);
-      if (effThrottle > 0.2 && this.gear >= 1) {
+      if (effThrottle > 0.2 && this.gear >= 1 && clutchEngage >= 0.05) {
         driveForce = driveForce * 1.26 + 1750;
       }
     }
 
-    // Realistic AT Creep Phenomenon (クリープ現象):
-    // When brake & accelerator are released, car gently pulls forward (~9 km/h) or reverse (~7 km/h).
+    // Realistic Creep Phenomenon (クリープ現象):
+    // AT: forward only (no runaway reverse creep when BACK is released).
+    // MT: mild idle creep when clutch is engaged in 1st or R.
     if (!handbrake && effBrake < 0.08 && effThrottle < 0.05) {
-      if (this.gear >= 1 && vFwd < 2.5) {
-        driveForce += clamp((2.5 - vFwd) * 950, 0, 1650);
-      } else if (this.gear === -1 && vFwd > -1.9) {
-        driveForce -= clamp((vFwd + 1.9) * 850, 0, 1450);
+      if (autoTx) {
+        if (this.gear >= 1 && vFwd < 2.5) {
+          driveForce += clamp((2.5 - vFwd) * 950, 0, 1650);
+        }
+      } else if (clutchEngage > 0.55) {
+        if (this.gear === 1 && vFwd < 2.1) {
+          driveForce += clamp((2.1 - vFwd) * 800, 0, 1300) * clutchEngage;
+        } else if (this.gear === -1 && vFwd > -1.8) {
+          driveForce -= clamp((vFwd + 1.8) * 750, 0, 1200) * clutchEngage;
+        }
       }
     }
 
-    // Engine braking off-throttle (above creep speed so it doesn't fight creep).
-    if (effThrottle < 0.05 && Math.abs(vFwd) > 2.7) {
-      driveForce -= Math.sign(vFwd) * (240 + Math.abs(this.rpm) * 0.085);
+    // Engine braking off-throttle (decoupled in Neutral or when clutch is pressed).
+    if (effThrottle < 0.05 && Math.abs(vFwd) > 2.7 && this.gear !== 0) {
+      driveForce -= Math.sign(vFwd) * (240 + Math.abs(this.rpm) * 0.085) * clutchEngage;
     }
 
     // Braking & aerodynamic drag.
@@ -564,8 +648,8 @@ export class CarPhysics {
     const slopeForce = -spec.mass * GRAVITY * forwardSlopeY * 1.18;
 
     let totalLongForce = driveForce + brakeForce + handbrakeDrag + dragForce + rollingRes + slopeForce;
-    // Holding brake/handbrake while stopped cleanly counters creep & downhill slope.
-    if (Math.abs(vFwd) < 0.25 && effThrottle < 0.05 && (effBrake > 0.1 || handbrake) && this.gear >= 1) {
+    // Holding brake/handbrake while stopped cleanly counters creep & downhill slope in any gear.
+    if (Math.abs(vFwd) < 0.25 && effThrottle < 0.05 && (effBrake > 0.1 || handbrake)) {
       totalLongForce = 0;
     }
 
@@ -601,9 +685,10 @@ export class CarPhysics {
       ? 1.0 - 0.20 * effThrottle
       : (spec.drivetrain === 'AWD' ? 1.06 : 1.0);
     const rearHandbrakeMult = handbrake ? 0.32 : 1.0;
+    const clutchKickMult = this.clutchKickTimer > 0 ? (isFR ? 0.62 : 0.80) : 1.0;
 
     const frontPeak = loadFront * spec.frontGrip * gutterGripBonus;
-    const rearPeak = loadRear * spec.rearGrip * gutterGripBonus * powerOversteer * rearHandbrakeMult;
+    const rearPeak = loadRear * spec.rearGrip * gutterGripBonus * powerOversteer * rearHandbrakeMult * clutchKickMult;
 
     // Lateral forces (opposing slip angle, positive = pushes LEFT).
     const fLatFront = -pacejkaCurve(frontSlip, frontPeak, 4.4, 1.42);
@@ -837,11 +922,52 @@ export class CarPhysics {
     const headingDot = nSin * post.tangent.x + nCos * post.tangent.z;
     this.wrongWay = !this.track.isFreeRoam && this.speedKmh > 12 && headingDot < -0.35;
 
-    // Progress, sectors & finish line detection.
-    this.progress = post.progress;
-    if (timingActive && !this.finished) {
-      this.lapTime += dt;
-      if (!this.track.isFreeRoam) {
+    // Progress, sectors, laps & finish line detection.
+    if (this.track.isFreeRoam) {
+      this.progress = post.progress;
+      if (timingActive && !this.finished) {
+        this.lapTime += dt;
+      }
+    } else if (this.track.isClosedLoop) {
+      const L = Math.max(1, this.track.totalLength);
+      const lapS = ((post.s - this.track.startS) % L + L) % L;
+      if (timingActive && !this.finished) {
+        this.lapTime += dt;
+        if (this.lapCheckpoint === 0 && lapS >= 0.25 * L && lapS < 0.55 * L) {
+          this.lapCheckpoint = 1;
+          this.sectorTimes[0] = this.lapTime - this.currentLapStart;
+          events.sectorReached = 0;
+        } else if (this.lapCheckpoint === 1 && lapS >= 0.58 * L && lapS < 0.85 * L) {
+          this.lapCheckpoint = 2;
+          this.sectorTimes[1] = this.lapTime - this.currentLapStart;
+          events.sectorReached = 1;
+        } else if (this.lapCheckpoint === 2 && lapS >= 0.85 * L) {
+          this.lapCheckpoint = 3;
+        } else if (this.lapCheckpoint === 3 && lapS < 0.18 * L) {
+          this.lapTimes.push(this.lapTime - this.currentLapStart);
+          this.currentLapStart = this.lapTime;
+          this.sectorTimes = [null, null];
+          if (this.currentLap < this.totalLaps) {
+            events.lapCompleted = this.currentLap;
+            this.currentLap += 1;
+            this.lapCheckpoint = 0;
+          } else {
+            this.finished = true;
+            this.finishTime = this.lapTime;
+            events.justFinished = true;
+          }
+        }
+      }
+      if (this.finished) {
+        this.progress = 1;
+      } else {
+        const lapFrac = (this.lapCheckpoint === 0 && lapS > 0.80 * L) ? 0 : clamp(lapS / L, 0, 0.999);
+        this.progress = clamp(((this.currentLap - 1) + lapFrac) / this.totalLaps, 0, 0.999);
+      }
+    } else {
+      this.progress = post.progress;
+      if (timingActive && !this.finished) {
+        this.lapTime += dt;
         for (let i = 0; i < this.track.sectorRatios.length; i++) {
           if (this.sectorTimes[i] === null && this.progress >= this.track.sectorRatios[i]) {
             this.sectorTimes[i] = this.lapTime;

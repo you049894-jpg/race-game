@@ -26,6 +26,7 @@ export const COURSE_SPECS = {
     hasGutter: true,
     isDaytime: false,
     isFreeRoam: false,
+    totalLaps: 1,
     lengthLabel: '2.8 km',
     lanesLabel: '片側1車線',
     accent: '#f59e0b',
@@ -41,6 +42,7 @@ export const COURSE_SPECS = {
     hasGutter: false,
     isDaytime: false,
     isFreeRoam: false,
+    totalLaps: 1,
     lengthLabel: '3.2 km',
     lanesLabel: '片側3車線',
     accent: '#38bdf8',
@@ -56,6 +58,7 @@ export const COURSE_SPECS = {
     hasGutter: false,
     isDaytime: true,
     isFreeRoam: false,
+    totalLaps: 1,
     lengthLabel: '3.2 km',
     lanesLabel: '片側3車線',
     accent: '#22c55e',
@@ -72,9 +75,27 @@ export const COURSE_SPECS = {
     isDaytime: true,
     isFreeRoam: true,
     isClosedLoop: true,
+    totalLaps: 1,
     lengthLabel: 'FREE',
     lanesLabel: '自由走行',
     accent: '#facc15',
+  },
+  kart_race: {
+    id: 'kart_race',
+    name: 'サーキット3周',
+    shortTitle: 'CIRCUIT 3-LAP',
+    subtitle: '昼 / 外壁あり / 3周レース',
+    roadWidth: 18.0,
+    hasTraffic: false,
+    hasCrossTraffic: false,
+    hasGutter: false,
+    isDaytime: true,
+    isFreeRoam: false,
+    isClosedLoop: true,
+    totalLaps: 3,
+    lengthLabel: '3周',
+    lanesLabel: 'サーキット',
+    accent: '#ef4444',
   },
 };
 
@@ -83,6 +104,7 @@ export const COURSE_LIST = [
   COURSE_SPECS.residential,
   COURSE_SPECS.day_city,
   COURSE_SPECS.free_circuit,
+  COURSE_SPECS.kart_race,
 ];
 
 export const CAR_SPECS = {
@@ -479,6 +501,7 @@ export class TougeTrack {
     this.isDaytime = Boolean(this.courseSpec.isDaytime);
     this.isFreeRoam = Boolean(this.courseSpec.isFreeRoam);
     this.isClosedLoop = Boolean(this.courseSpec.isClosedLoop);
+    this.totalLaps = this.courseSpec.totalLaps || 1;
     this.freeRoamBounds = this.isFreeRoam
       ? { minX: -505, maxX: 505, minZ: -325, maxZ: 325 }
       : null;
@@ -486,7 +509,7 @@ export class TougeTrack {
     this.gutterOuter = 5.15;
     this.sectorRatios = [0.33, 0.66];
     this.finishS = 0;
-    this.startS = this.isFreeRoam ? 210 : 54;
+    this.startS = this.isClosedLoop ? 210 : 54;
     this.samples = [];
     this.intersections = [];
     this.turnCorners = [];
@@ -495,7 +518,7 @@ export class TougeTrack {
   }
 
   _buildSamples() {
-    const srcPoints = this.courseId === 'free_circuit'
+    const srcPoints = (this.courseId === 'free_circuit' || this.courseId === 'kart_race')
       ? FREE_CIRCUIT_CONTROL_POINTS
       : this.courseId === 'day_city'
         ? DAY_CITY_CONTROL_POINTS
@@ -546,11 +569,16 @@ export class TougeTrack {
     this.finishS = Math.max(this.startS + 100, this.totalLength - 85);
 
     const n = uniform.length;
+    const ringN = this.isClosedLoop && n > 1 ? n - 1 : n;
     const yaws = new Float64Array(n);
 
     for (let i = 0; i < n; i++) {
-      const prev = uniform[Math.max(0, i - 1)].pos;
-      const next = uniform[Math.min(n - 1, i + 1)].pos;
+      const prev = this.isClosedLoop
+        ? uniform[(i - 1 + ringN) % ringN].pos
+        : uniform[Math.max(0, i - 1)].pos;
+      const next = this.isClosedLoop
+        ? uniform[(i + 1) % ringN].pos
+        : uniform[Math.min(n - 1, i + 1)].pos;
       const tangent = normalize3({
         x: next.x - prev.x,
         y: next.y - prev.y,
@@ -583,12 +611,18 @@ export class TougeTrack {
     // With yaw = atan2(tx, tz), increasing yaw turns LEFT.
     const span = 5;
     for (let i = 0; i < n; i++) {
-      const i0 = Math.max(0, i - span);
-      const i1 = Math.min(n - 1, i + span);
+      const i0 = this.isClosedLoop
+        ? (i - span + ringN) % ringN
+        : Math.max(0, i - span);
+      const i1 = this.isClosedLoop
+        ? (i + span) % ringN
+        : Math.min(n - 1, i + span);
       let dyaw = yaws[i1] - yaws[i0];
       while (dyaw > Math.PI) dyaw -= Math.PI * 2;
       while (dyaw < -Math.PI) dyaw += Math.PI * 2;
-      const ds = Math.max(0.5, this.samples[i1].s - this.samples[i0].s);
+      const ds = this.isClosedLoop
+        ? span * 2 * targetSpacing
+        : Math.max(0.5, this.samples[i1].s - this.samples[i0].s);
       const curv = dyaw / ds; // rad/m (+ left, - right)
       this.samples[i].curvature = curv;
       this.samples[i].bank = Math.max(-0.08, Math.min(0.08, curv * 1.4));
@@ -600,9 +634,17 @@ export class TougeTrack {
     for (let i = 0; i < n; i++) {
       let sum = 0;
       let cnt = 0;
-      for (let j = Math.max(0, i - kWin); j <= Math.min(n - 1, i + kWin); j++) {
-        sum += this.samples[j].curvature;
-        cnt++;
+      if (this.isClosedLoop) {
+        for (let offset = -kWin; offset <= kWin; offset++) {
+          const j = (i + offset + ringN) % ringN;
+          sum += this.samples[j].curvature;
+          cnt++;
+        }
+      } else {
+        for (let j = Math.max(0, i - kWin); j <= Math.min(n - 1, i + kWin); j++) {
+          sum += this.samples[j].curvature;
+          cnt++;
+        }
       }
       smoothed[i] = sum / cnt;
     }
@@ -723,12 +765,27 @@ export class TougeTrack {
 
   query(worldPos, hintIndex = -1) {
     const n = this.samples.length;
+    const ringN = this.isClosedLoop && n > 1 ? n - 1 : n;
     const px = worldPos.x;
     const pz = worldPos.z;
     let bestIdx = 0;
     let bestDistSq = Infinity;
 
     const searchRange = (start, end, step = 1) => {
+      if (this.isClosedLoop) {
+        for (let i = start; i <= end; i += step) {
+          const idx = ((i % ringN) + ringN) % ringN;
+          const sp = this.samples[idx].pos;
+          const dx = px - sp.x;
+          const dz = pz - sp.z;
+          const dSq = dx * dx + dz * dz;
+          if (dSq < bestDistSq) {
+            bestDistSq = dSq;
+            bestIdx = idx;
+          }
+        }
+        return;
+      }
       const s = Math.max(0, start);
       const e = Math.min(n - 1, end);
       for (let i = s; i <= e; i += step) {
@@ -750,17 +807,19 @@ export class TougeTrack {
     // Fallback global scan if no hint or car jumped far away.
     if (bestDistSq > 900 || hintIndex < 0) {
       bestDistSq = Infinity;
-      searchRange(0, n - 1, 8);
+      searchRange(0, ringN - 1, 8);
       searchRange(bestIdx - 10, bestIdx + 10, 1);
     }
 
     // Refine projection on best adjacent segment [i0, i1].
-    const i0 = Math.max(0, Math.min(n - 2, bestIdx === n - 1 ? n - 2 : bestIdx));
-    let segIdx = i0;
+    const candidates = this.isClosedLoop
+      ? [((bestIdx - 1 + ringN) % ringN), (bestIdx % ringN)]
+      : [Math.max(0, bestIdx - 1), Math.min(n - 2, bestIdx)];
+    let segIdx = candidates[1];
     let segT = 0;
     let bestProjDistSq = Infinity;
 
-    for (const candidate of [Math.max(0, bestIdx - 1), Math.min(n - 2, bestIdx)]) {
+    for (const candidate of candidates) {
       const a = this.samples[candidate].pos;
       const b = this.samples[candidate + 1].pos;
       const abx = b.x - a.x;
@@ -813,7 +872,9 @@ export class TougeTrack {
     const progress = Math.max(0, Math.min(1, (s - this.startS) / (this.finishS - this.startS)));
 
     return {
-      index: segT < 0.5 ? segIdx : segIdx + 1,
+      index: this.isClosedLoop
+        ? ((segT < 0.5 ? segIdx : segIdx + 1) % ringN)
+        : (segT < 0.5 ? segIdx : segIdx + 1),
       s,
       progress,
       pos,
@@ -830,6 +891,23 @@ export class TougeTrack {
   }
 
   getGridTransform(slotIndex = 0) {
+    if (this.isClosedLoop) {
+      const row = Math.floor(slotIndex / 2);
+      const col = slotIndex % 2;
+      const s = Math.max(12, this.startS - 7 - row * 8.5);
+      const lateral = col === 0 ? -3.4 : 3.4;
+      const sp = this.sampleAtS(s);
+      return {
+        x: sp.pos.x + sp.right.x * lateral,
+        y: sp.pos.y,
+        z: sp.pos.z + sp.right.z * lateral,
+        yaw: sp.yaw,
+        s,
+        lateral,
+        sampleIndex: sp.index,
+      };
+    }
+
     if (this.hasTraffic) {
       // 3-across starting grid inside the left 3 outbound lanes
       const lanes = [-8.7, -5.5, -2.3];
@@ -1059,7 +1137,7 @@ export class TougeTrack {
   }
 
   buildSceneObjects(THREE) {
-    if (this.courseId === 'free_circuit') {
+    if (this.courseId === 'free_circuit' || this.courseId === 'kart_race') {
       return buildCircuitScene(THREE, this);
     }
     if (this.courseId === 'residential' || this.courseId === 'day_city') {

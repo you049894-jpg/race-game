@@ -40,6 +40,7 @@
     <div class="hud-top-left">
       <div class="tl-row">
         <div class="rank-wrap"><span class="rank-lbl">P</span><span id="hud-pos">1</span><span id="hud-total" class="rank-tot">/1</span></div>
+        <div id="hud-lap" class="lap-pill hidden">LAP 1/3</div>
         <div id="hud-timer" class="timer-val">00:00.00</div>
       </div>
       <div class="prog-track"><div id="hud-progress-fill" class="prog-fill"></div></div>
@@ -91,13 +92,18 @@
       </div>
     </div>
 
-    <!-- Bottom Left: Brake & Accelerator Pedals (+ Handbrake) -->
-    <div class="controls-left">
+    <!-- Bottom Left: Brake & Accelerator Pedals (+ Clutch in MT, Handbrake, Reverse) -->
+    <div id="controls-left" class="controls-left">
       <div class="left-aux-row">
         <button id="btn-handbrake" class="handbrake-btn" type="button">SIDE</button>
         <button id="btn-reverse" class="reverse-btn" type="button">BACK</button>
       </div>
       <div class="pedals-row">
+        <div id="pedal-clutch" class="pedal clutch hidden" role="button" aria-label="クラッチペダル">
+          <div id="pedal-clutch-fill" class="pedal-fill clutch-fill"></div>
+          <div class="pedal-ribs"></div>
+          <span class="pedal-label">CLUTCH</span>
+        </div>
         <div id="pedal-brake" class="pedal brake" role="button" aria-label="ブレーキペダル">
           <div id="pedal-brake-fill" class="pedal-fill brake-fill"></div>
           <div class="pedal-ribs"></div>
@@ -108,6 +114,29 @@
           <div class="pedal-ribs"></div>
           <span class="pedal-label">GAS</span>
         </div>
+      </div>
+    </div>
+
+    <!-- MT H-Pattern Gear Lever (shown only in MT mode) -->
+    <div id="controls-shifter" class="controls-shifter hidden">
+      <div id="shifter-hint" class="shifter-hint hidden">クラッチを踏んで変速!</div>
+      <div id="h-shifter" class="h-shifter" role="group" aria-label="Hパターンギアレバー">
+        <svg class="h-gate-svg" viewBox="0 0 120 120" width="100%" height="100%">
+          <line x1="17" y1="22" x2="17" y2="98" stroke="rgba(255,255,255,0.28)" stroke-width="6" stroke-linecap="round"/>
+          <line x1="46" y1="22" x2="46" y2="98" stroke="rgba(255,255,255,0.28)" stroke-width="6" stroke-linecap="round"/>
+          <line x1="75" y1="22" x2="75" y2="98" stroke="rgba(255,255,255,0.28)" stroke-width="6" stroke-linecap="round"/>
+          <line x1="104" y1="60" x2="104" y2="98" stroke="rgba(239,68,68,0.45)" stroke-width="6" stroke-linecap="round"/>
+          <line x1="17" y1="60" x2="104" y2="60" stroke="rgba(255,255,255,0.32)" stroke-width="6" stroke-linecap="round"/>
+        </svg>
+        <span class="gear-slot" data-gear="1" style="left:14%;top:18%;">1</span>
+        <span class="gear-slot" data-gear="3" style="left:38%;top:18%;">3</span>
+        <span class="gear-slot" data-gear="5" style="left:62%;top:18%;">5</span>
+        <span class="gear-slot neutral" data-gear="0" style="left:50%;top:50%;">N</span>
+        <span class="gear-slot" data-gear="2" style="left:14%;top:82%;">2</span>
+        <span class="gear-slot" data-gear="4" style="left:38%;top:82%;">4</span>
+        <span class="gear-slot" data-gear="6" style="left:62%;top:82%;">6</span>
+        <span class="gear-slot rev" data-gear="-1" style="left:87%;top:82%;">R</span>
+        <div id="shifter-knob" class="shifter-knob">1</div>
       </div>
     </div>
 
@@ -152,6 +181,14 @@
 
       <div id="course-selector" class="course-grid"></div>
       <div id="car-selector" class="car-grid"></div>
+
+      <div id="tx-selector" class="tx-bar">
+        <span class="tx-bar-label">シフト方式:</span>
+        <div class="tx-toggle-group">
+          <button id="btn-mode-at" class="tx-opt active" type="button" data-tx="at">AT オートマ</button>
+          <button id="btn-mode-mt" class="tx-opt" type="button" data-tx="mt">MT マニュアル（クラッチ＆シフト）</button>
+        </div>
+      </div>
 
       <div id="lobby-home" class="action-buttons">
         <button id="btn-solo" class="btn-primary" type="button">ソロ走行（運転席）</button>

@@ -22,8 +22,8 @@ class TougeCockpitApp {
   constructor() {
     this.mode = 'menu'; // 'menu' | 'browser' | 'room' | 'countdown' | 'racing' | 'results'
     this.isOnlineRace = false;
-    this.autoTx = true;
     this.profile = this._loadProfile();
+    this.autoTx = this.profile.autoTx !== false;
     this.courseId = this.profile.courseId || 'akina';
     this.currentSpec = CAR_SPECS[this.profile.carId] || CAR_SPECS.trueno86;
     this.bestTime = this._loadBestTime(this.courseId);
@@ -56,7 +56,7 @@ class TougeCockpitApp {
 
     this.controls = new MobileControls({
       onInteract: () => this.sound.unlock(),
-      onToggleTx: () => { this.autoTx = !this.autoTx; },
+      onToggleTx: () => this._setAutoTx(!this.autoTx),
       onCycleCam: () => { this.scene.cycleCamera(); },
       onReset: () => {
         if (this.mode === 'racing') {
@@ -133,14 +133,27 @@ class TougeCockpitApp {
         carId,
         courseId,
         color: CAR_SPECS[carId].color,
+        autoTx: raw.autoTx !== false,
       };
     } catch {
-      return { name: 'DRIVER', carId: 'trueno86', courseId: 'akina', color: CAR_SPECS.trueno86.color };
+      return { name: 'DRIVER', carId: 'trueno86', courseId: 'akina', color: CAR_SPECS.trueno86.color, autoTx: true };
     }
   }
 
   _saveProfile() {
     try { localStorage.setItem(STORAGE_KEY_PROFILE, JSON.stringify(this.profile)); } catch {}
+  }
+
+  _setAutoTx(flag) {
+    this.autoTx = Boolean(flag);
+    this.profile.autoTx = this.autoTx;
+    this._saveProfile();
+    if (this.autoTx && this.physics.gear === 0) {
+      this.physics.gear = 1;
+    }
+    this.btnModeAt?.classList.toggle('active', this.autoTx);
+    this.btnModeMt?.classList.toggle('active', !this.autoTx);
+    this.controls?.syncShifterVisual(this.physics.gear, !this.autoTx, this.physics.clutchWarningTimer > 0);
   }
 
   _applyCourse(courseId, trafficSeed = null) {
@@ -221,6 +234,19 @@ class TougeCockpitApp {
       }
     };
     renderCars();
+
+    // AT / MT Transmission Mode Selector
+    this.btnModeAt = document.getElementById('btn-mode-at');
+    this.btnModeMt = document.getElementById('btn-mode-mt');
+    this.btnModeAt?.addEventListener('click', () => {
+      this.sound.unlock();
+      this._setAutoTx(true);
+    });
+    this.btnModeMt?.addEventListener('click', () => {
+      this.sound.unlock();
+      this._setAutoTx(false);
+    });
+    this._setAutoTx(this.autoTx);
 
     // Menu buttons
     document.getElementById('btn-solo').addEventListener('click', () => {
@@ -318,7 +344,7 @@ class TougeCockpitApp {
     document.getElementById('btn-exit-race').addEventListener('click', () => this._exitToMenu());
 
     document.getElementById('btn-tx-toggle').addEventListener('click', () => {
-      this.autoTx = !this.autoTx;
+      this._setAutoTx(!this.autoTx);
     });
     document.getElementById('btn-shift-up').addEventListener('pointerdown', (e) => {
       e.preventDefault();
@@ -549,9 +575,26 @@ class TougeCockpitApp {
           }
         }
 
+        if (events.shiftResult === 'ok') {
+          this.sound.playShiftClick();
+        } else if (events.shiftResult === 'need_clutch') {
+          this.sound.playGearGrind();
+        } else if (events.shiftResult === 'too_fast_rev') {
+          this.sound.playGearGrind();
+          this.hud.showSectorToast('停止してからRに入れてください');
+        }
+
         if (events.sectorReached >= 0) {
           this.sound.playSectorChime();
           this.hud.showSectorToast(`SECTOR ${events.sectorReached + 1}  ${formatTime(this.physics.sectorTimes[events.sectorReached])}`);
+        }
+
+        if (events.lapCompleted > 0) {
+          this.sound.playSectorChime();
+          const lapLabel = this.physics.currentLap === this.physics.totalLaps
+            ? `FINAL LAP! (LAP ${this.physics.currentLap}/${this.physics.totalLaps})`
+            : `LAP ${this.physics.currentLap} / ${this.physics.totalLaps}`;
+          this.hud.showSectorToast(lapLabel);
         }
 
         if (events.justFinished) {
@@ -582,8 +625,9 @@ class TougeCockpitApp {
         }
       }
 
-      // Sync on-screen steering wheel SVG with real physics caster angle!
+      // Sync on-screen steering wheel SVG & MT clutch/H-pattern shifter with physics state!
       this.controls.syncVisual(this.physics.wheelAngleDeg);
+      this.controls.syncShifterVisual(this.physics.gear, !this.autoTx, this.physics.clutchWarningTimer > 0);
 
       this.sound.update(this.physics, this.currentSpec, input.throttle, this.mode === 'countdown' || this.mode === 'racing');
 

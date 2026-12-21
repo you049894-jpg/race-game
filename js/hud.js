@@ -38,6 +38,7 @@ export class HUD {
 
     this.elPos = document.getElementById('hud-pos');
     this.elTotal = document.getElementById('hud-total');
+    this.elLap = document.getElementById('hud-lap');
     this.elTimer = document.getElementById('hud-timer');
     this.elProgFill = document.getElementById('hud-progress-fill');
     this.elProgPct = document.getElementById('hud-progress-pct');
@@ -179,16 +180,24 @@ export class HUD {
     const myRank = standings.findIndex((s) => s.isSelf) + 1 || 1;
     this.elPos.textContent = String(myRank);
     this.elTotal.textContent = `/${standings.length}`;
+    if (this.elLap) {
+      if (physics.totalLaps > 1) {
+        this.elLap.textContent = `LAP ${Math.min(physics.currentLap, physics.totalLaps)}/${physics.totalLaps}`;
+        this.elLap.classList.remove('hidden');
+      } else {
+        this.elLap.classList.add('hidden');
+      }
+    }
     this.elTimer.textContent = formatTime(physics.lapTime);
     const pct = Math.round(physics.progress * 100);
     this.elProgFill.style.width = `${pct}%`;
     this.elProgPct.textContent = `${pct}%`;
     this.elPing.textContent = isOnline ? (pingMs ? `${pingMs}ms` : 'ON') : 'SOLO';
 
-    this.elGear.textContent = physics.gear === -1 ? 'R' : String(physics.gear);
+    this.elGear.textContent = physics.gear === -1 ? 'R' : physics.gear === 0 ? 'N' : String(physics.gear);
     this.elTx.textContent = autoTx ? 'AT' : 'MT';
-    this.elShiftDown.classList.toggle('hidden', autoTx);
-    this.elShiftUp.classList.toggle('hidden', autoTx);
+    this.elShiftDown.classList.add('hidden');
+    this.elShiftUp.classList.add('hidden');
     this.elSpeed.textContent = String(Math.round(physics.speedKmh));
     this.elRpmFill.style.width = `${Math.min(100, Math.round((physics.rpm / spec.redlineRpm) * 100))}%`;
     this.elFps.textContent = `${fps}FPS`;
@@ -298,7 +307,7 @@ export class HUD {
       const row = document.createElement('div');
       row.className = 'room-item';
       const courseName = courseSpecs[r.courseId]?.name
-        || (r.courseId === 'free_circuit' ? 'フリーサーキット' : r.courseId === 'day_city' ? '昼の住宅街' : r.courseId === 'residential' ? '夜の住宅街' : '秋名ダウンヒル');
+        || (r.courseId === 'kart_race' ? 'サーキット3周' : r.courseId === 'free_circuit' ? 'フリーサーキット' : r.courseId === 'day_city' ? '昼の住宅街' : r.courseId === 'residential' ? '夜の住宅街' : '秋名ダウンヒル');
       const canJoin = r.status === 'lobby' && r.count < r.maxPlayers;
       row.innerHTML = `
         <div><strong>${escapeHtml(r.name)}</strong> <span class="badge-pill host">${escapeHtml(r.code)}</span>

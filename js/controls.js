@@ -15,27 +15,40 @@ export class MobileControls {
   constructor(callbacks = {}) {
     this.callbacks = callbacks;
 
+    this.controlsLeftEl = document.getElementById('controls-left');
+    this.clutchEl = document.getElementById('pedal-clutch');
+    this.clutchFill = document.getElementById('pedal-clutch-fill');
     this.brakeEl = document.getElementById('pedal-brake');
     this.brakeFill = document.getElementById('pedal-brake-fill');
     this.gasEl = document.getElementById('pedal-gas');
     this.gasFill = document.getElementById('pedal-gas-fill');
     this.hbEl = document.getElementById('btn-handbrake');
     this.revEl = document.getElementById('btn-reverse');
+    this.shifterWrap = document.getElementById('controls-shifter');
+    this.shifterEl = document.getElementById('h-shifter');
+    this.shifterKnob = document.getElementById('shifter-knob');
+    this.shifterHint = document.getElementById('shifter-hint');
+    this.gearSlots = this.shifterEl ? Array.from(this.shifterEl.querySelectorAll('.gear-slot')) : [];
     this.wheelPad = document.getElementById('steering-wheel-pad');
     this.wheelSvg = document.getElementById('steering-wheel-svg');
     this.wheelDegLabel = document.getElementById('steering-deg-label');
 
     // Independent multi-touch pointer IDs
+    this.clutchPointerId = null;
     this.brakePointerId = null;
     this.gasPointerId = null;
     this.hbPointerId = null;
     this.revPointerId = null;
+    this.shifterPointerId = null;
     this.wheelPointerId = null;
 
+    this.touchClutch = 0;
     this.touchBrake = 0;
     this.touchGas = 0;
     this.touchHandbrake = false;
     this.touchReverse = false;
+    this.pendingTargetGear = null;
+    this.lastShifterSlot = null;
     this.wheelHeld = false;
     this.wheelAngleDeg = 0;
     this.wheelPrevAngle = null;
@@ -44,10 +57,12 @@ export class MobileControls {
     this.keys = new Set();
     this.shiftQueue = { up: false, down: false };
 
+    this._bindPedal(this.clutchEl, 'clutch');
     this._bindPedal(this.brakeEl, 'brake');
     this._bindPedal(this.gasEl, 'gas');
     this._bindHandbrake();
     this._bindReverse();
+    this._bindShifter();
     this._bindSteeringWheel();
     this._bindKeyboard();
     this._bindAntiZoomGuards();
@@ -98,12 +113,17 @@ export class MobileControls {
   _bindPedal(el, kind) {
     if (!el) return;
 
+    const getActiveId = () => (kind === 'clutch' ? this.clutchPointerId : kind === 'brake' ? this.brakePointerId : this.gasPointerId);
+
     const updatePressure = (clientY) => {
       const rect = el.getBoundingClientRect();
       // Top edge = 100%, bottom edge = 45% (intuitive heel-to-toe analog modulation)
       const rel = clamp((rect.bottom - clientY) / Math.max(1, rect.height), 0, 1);
       const val = 0.45 + rel * 0.55;
-      if (kind === 'brake') {
+      if (kind === 'clutch') {
+        this.touchClutch = val;
+        if (this.clutchFill) this.clutchFill.style.height = `${Math.round(val * 100)}%`;
+      } else if (kind === 'brake') {
         this.touchBrake = val;
         if (this.brakeFill) this.brakeFill.style.height = `${Math.round(val * 100)}%`;
       } else {
@@ -113,7 +133,12 @@ export class MobileControls {
     };
 
     const release = () => {
-      if (kind === 'brake') {
+      if (kind === 'clutch') {
+        this.clutchPointerId = null;
+        this.touchClutch = 0;
+        el.classList.remove('active');
+        if (this.clutchFill) this.clutchFill.style.height = '0%';
+      } else if (kind === 'brake') {
         this.brakePointerId = null;
         this.touchBrake = 0;
         el.classList.remove('active');
@@ -129,9 +154,9 @@ export class MobileControls {
     el.addEventListener('pointerdown', (e) => {
       e.preventDefault();
       this.callbacks.onInteract?.();
-      const activeId = kind === 'brake' ? this.brakePointerId : this.gasPointerId;
-      if (activeId !== null) return;
-      if (kind === 'brake') this.brakePointerId = e.pointerId;
+      if (getActiveId() !== null) return;
+      if (kind === 'clutch') this.clutchPointerId = e.pointerId;
+      else if (kind === 'brake') this.brakePointerId = e.pointerId;
       else this.gasPointerId = e.pointerId;
       el.classList.add('active');
       try { el.setPointerCapture(e.pointerId); } catch {}
@@ -139,19 +164,16 @@ export class MobileControls {
     });
 
     el.addEventListener('pointermove', (e) => {
-      const activeId = kind === 'brake' ? this.brakePointerId : this.gasPointerId;
-      if (e.pointerId !== activeId) return;
+      if (e.pointerId !== getActiveId()) return;
       e.preventDefault();
       updatePressure(e.clientY);
     });
 
     el.addEventListener('pointerup', (e) => {
-      const activeId = kind === 'brake' ? this.brakePointerId : this.gasPointerId;
-      if (e.pointerId === activeId) release();
+      if (e.pointerId === getActiveId()) release();
     });
     el.addEventListener('pointercancel', (e) => {
-      const activeId = kind === 'brake' ? this.brakePointerId : this.gasPointerId;
-      if (e.pointerId === activeId) release();
+      if (e.pointerId === getActiveId()) release();
     });
   }
 
@@ -200,6 +222,56 @@ export class MobileControls {
     });
     this.revEl.addEventListener('pointercancel', (e) => {
       if (e.pointerId === this.revPointerId) release();
+    });
+  }
+
+  _bindShifter() {
+    if (!this.shifterEl) return;
+
+    const slotFromPoint = (clientX, clientY) => {
+      const r = this.shifterEl.getBoundingClientRect();
+      const nx = clamp((clientX - r.left) / Math.max(1, r.width), 0, 1);
+      const ny = clamp((clientY - r.top) / Math.max(1, r.height), 0, 1);
+      if (ny < 0.36) {
+        return nx < 0.27 ? 1 : nx < 0.52 ? 3 : 5;
+      }
+      if (ny > 0.64) {
+        return nx < 0.26 ? 2 : nx < 0.50 ? 4 : nx < 0.74 ? 6 : -1;
+      }
+      return 0;
+    };
+
+    const release = () => {
+      this.shifterPointerId = null;
+      this.lastShifterSlot = null;
+    };
+
+    this.shifterEl.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      this.callbacks.onInteract?.();
+      if (this.shifterPointerId !== null) return;
+      this.shifterPointerId = e.pointerId;
+      try { this.shifterEl.setPointerCapture(e.pointerId); } catch {}
+      const slot = slotFromPoint(e.clientX, e.clientY);
+      this.pendingTargetGear = slot;
+      this.lastShifterSlot = slot;
+    });
+
+    this.shifterEl.addEventListener('pointermove', (e) => {
+      if (e.pointerId !== this.shifterPointerId) return;
+      e.preventDefault();
+      const slot = slotFromPoint(e.clientX, e.clientY);
+      if (slot !== this.lastShifterSlot) {
+        this.pendingTargetGear = slot;
+        this.lastShifterSlot = slot;
+      }
+    });
+
+    this.shifterEl.addEventListener('pointerup', (e) => {
+      if (e.pointerId === this.shifterPointerId) release();
+    });
+    this.shifterEl.addEventListener('pointercancel', (e) => {
+      if (e.pointerId === this.shifterPointerId) release();
     });
   }
 
@@ -277,23 +349,37 @@ export class MobileControls {
         if (code === 'KeyE') this.shiftQueue.up = true;
         if (code === 'KeyQ') this.shiftQueue.down = true;
         if (code === 'KeyR') this.callbacks.onReset?.();
+        if (code === 'Digit1') this.pendingTargetGear = 1;
+        if (code === 'Digit2') this.pendingTargetGear = 2;
+        if (code === 'Digit3') this.pendingTargetGear = 3;
+        if (code === 'Digit4') this.pendingTargetGear = 4;
+        if (code === 'Digit5') this.pendingTargetGear = 5;
+        if (code === 'Digit6') this.pendingTargetGear = 6;
+        if (code === 'Digit0' || code === 'KeyN') this.pendingTargetGear = 0;
+        if (code === 'KeyX') this.pendingTargetGear = -1;
       }
       this.keys.add(code);
     });
     window.addEventListener('keyup', (e) => this.keys.delete(e.code));
     window.addEventListener('blur', () => {
       this.keys.clear();
+      this.touchClutch = 0;
       this.touchBrake = 0;
       this.touchGas = 0;
       this.touchHandbrake = false;
       this.touchReverse = false;
       this.wheelHeld = false;
+      this.clutchPointerId = null;
       this.brakePointerId = null;
       this.gasPointerId = null;
       this.hbPointerId = null;
       this.revPointerId = null;
+      this.shifterPointerId = null;
+      this.lastShifterSlot = null;
       this.wheelPointerId = null;
       this.wheelPrevAngle = null;
+      if (this.clutchFill) this.clutchFill.style.height = '0%';
+      this.clutchEl?.classList.remove('active');
       this.revEl?.classList.remove('active');
       this.hbEl?.classList.remove('active');
     });
@@ -306,6 +392,7 @@ export class MobileControls {
   }
 
   readInput(autoTx) {
+    const keyClutch = (this.keys.has('KeyV') || this.keys.has('ControlLeft')) ? 1 : 0;
     const keyGas = (this.keys.has('KeyW') || this.keys.has('ArrowUp')) ? 1 : 0;
     const keyBrake = (this.keys.has('KeyS') || this.keys.has('ArrowDown')) ? 1 : 0;
     let keySteer = 0;
@@ -319,7 +406,11 @@ export class MobileControls {
     this.shiftQueue.up = false;
     this.shiftQueue.down = false;
 
+    const targetGear = this.pendingTargetGear;
+    this.pendingTargetGear = null;
+
     return {
+      clutch: Math.max(this.touchClutch, keyClutch),
       throttle: Math.max(this.touchGas, keyGas),
       brake: Math.max(this.touchBrake, keyBrake),
       handbrake: this.touchHandbrake || keyHb,
@@ -329,8 +420,40 @@ export class MobileControls {
       keySteer,
       shiftUp,
       shiftDown,
+      targetGear,
       autoTransmission: autoTx,
     };
+  }
+
+  /**
+   * Synchronizes MT Clutch pedal, Reverse button visibility, and H-pattern Gear Lever knob.
+   */
+  syncShifterVisual(currentGear, isMt, showClutchHint = false) {
+    this.controlsLeftEl?.classList.toggle('mt-mode', Boolean(isMt));
+    this.clutchEl?.classList.toggle('hidden', !isMt);
+    this.revEl?.classList.toggle('hidden', Boolean(isMt));
+    this.shifterWrap?.classList.toggle('hidden', !isMt);
+    this.shifterHint?.classList.toggle('hidden', !isMt || !showClutchHint);
+
+    if (!isMt || !this.shifterKnob) return;
+    const coords = {
+      1: [14, 18],
+      2: [14, 82],
+      3: [38, 18],
+      4: [38, 82],
+      5: [62, 18],
+      6: [62, 82],
+      0: [50, 50],
+      [-1]: [87, 82],
+    };
+    const pos = coords[currentGear] || coords[0];
+    this.shifterKnob.style.left = `${pos[0]}%`;
+    this.shifterKnob.style.top = `${pos[1]}%`;
+    this.shifterKnob.textContent = currentGear === -1 ? 'R' : currentGear === 0 ? 'N' : String(currentGear);
+
+    for (const el of this.gearSlots) {
+      el.classList.toggle('active', Number(el.dataset.gear) === currentGear);
+    }
   }
 
   /**

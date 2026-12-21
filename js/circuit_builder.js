@@ -235,9 +235,38 @@ function createCheckeredLineTexture(THREE) {
   return tex;
 }
 
+function createTrackWallTexture(THREE) {
+  const canvas = document.createElement('canvas');
+  canvas.width = 64;
+  canvas.height = 256;
+  const ctx = canvas.getContext('2d');
+  // Alternating red/white racing barrier bands running along the track (V axis = distance s)
+  // U axis (x) maps bottom (0) to top (64) of the wall ribbon!
+  ctx.fillStyle = '#e5e7eb';
+  ctx.fillRect(0, 0, 64, 128);
+  ctx.fillStyle = '#dc2626';
+  ctx.fillRect(0, 128, 64, 128);
+  // Concrete base along bottom edge (low U)
+  ctx.fillStyle = '#475569';
+  ctx.fillRect(0, 0, 14, 256);
+  // Dark metallic top rail cap (high U)
+  ctx.fillStyle = '#1e293b';
+  ctx.fillRect(54, 0, 10, 256);
+  // Subtle panel seam
+  ctx.fillStyle = 'rgba(15,23,42,0.35)';
+  ctx.fillRect(0, 125, 64, 6);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.anisotropy = 4;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
 export function buildCircuitScene(THREE, track) {
   const group = new THREE.Group();
   const hw = track.halfWidth;
+  const enclosed = !track.isFreeRoam;
   const bounds = track.freeRoamBounds || { minX: -505, maxX: 505, minZ: -325, maxZ: 325 };
   const dummy = new THREE.Object3D();
 
@@ -393,7 +422,7 @@ export function buildCircuitScene(THREE, track) {
   bar.position.set(0, 8.2, 0);
   gantry.add(lp, rp, bar);
 
-  const bannerTex = createSignTexture(THREE, 'START / GOAL', '#facc15', '#111827', false);
+  const bannerTex = createSignTexture(THREE, enclosed ? 'START / GOAL  3 LAPS' : 'START / GOAL', '#facc15', '#111827', false);
   const banner = new THREE.Mesh(
     new THREE.PlaneGeometry(track.roadWidth * 0.75, 1.35),
     new THREE.MeshBasicMaterial({ map: bannerTex, side: THREE.DoubleSide }),
@@ -469,7 +498,7 @@ export function buildCircuitScene(THREE, track) {
   // "KIDS KART" decorative paddock sign
   const kkSign = new THREE.Mesh(
     new THREE.PlaneGeometry(28, 9),
-    new THREE.MeshBasicMaterial({ map: createSignTexture(THREE, 'FREE PIT AREA', '#ffffff', '#0f172a', false), side: THREE.DoubleSide }),
+    new THREE.MeshBasicMaterial({ map: createSignTexture(THREE, enclosed ? 'RACE PIT LANE' : 'FREE PIT AREA', '#ffffff', '#0f172a', false), side: THREE.DoubleSide }),
   );
   kkSign.position.set(-72, 4.6, 226);
   group.add(kkSign);
@@ -489,6 +518,106 @@ export function buildCircuitScene(THREE, track) {
   );
   mPole.position.set(112, 4.25, -24);
   group.add(mPole);
+
+  // 8.5 Enclosed Circuit Race Outer Barrier Walls along BOTH track edges (`kart_race`)
+  if (enclosed) {
+    const wallTex = createTrackWallTexture(THREE);
+    const trackWallMat = new THREE.MeshStandardMaterial({
+      map: wallTex,
+      roughness: 0.62,
+      metalness: 0.15,
+      side: THREE.DoubleSide,
+    });
+    const wallCapMat = new THREE.MeshStandardMaterial({
+      color: 0x334155,
+      roughness: 0.7,
+      metalness: 0.25,
+      side: THREE.DoubleSide,
+    });
+    const wallOuterMat = new THREE.MeshStandardMaterial({
+      color: 0xcbd5e1,
+      roughness: 0.8,
+      side: THREE.DoubleSide,
+    });
+
+    const innerEdge = hw + 0.08;
+    const outerEdge = hw + 0.65;
+    const wallHeight = 1.25;
+
+    for (const side of [-1, 1]) {
+      // Inner racing barrier face (red/white striped)
+      const innerGeo = track._buildRibbonGeometry(
+        THREE,
+        () => ({ lat: side * innerEdge, dy: 0 }),
+        () => ({ lat: side * innerEdge, dy: wallHeight }),
+        (sp) => sp.s / 9.0,
+        null,
+        1,
+      );
+      group.add(new THREE.Mesh(innerGeo, trackWallMat));
+
+      // Top cap ribbon so wall appears thick & solid from cockpit and mirrors
+      const capGeo = track._buildRibbonGeometry(
+        THREE,
+        () => ({ lat: side * innerEdge, dy: wallHeight }),
+        () => ({ lat: side * outerEdge, dy: wallHeight }),
+        (sp) => sp.s / 9.0,
+        null,
+        1,
+      );
+      group.add(new THREE.Mesh(capGeo, wallCapMat));
+
+      // Outer back face
+      const outerGeo = track._buildRibbonGeometry(
+        THREE,
+        () => ({ lat: side * outerEdge, dy: 0 }),
+        () => ({ lat: side * outerEdge, dy: wallHeight }),
+        (sp) => sp.s / 9.0,
+        null,
+        1,
+      );
+      group.add(new THREE.Mesh(outerGeo, wallOuterMat));
+    }
+
+    // Tire barrier stacks outside fast corners for authentic circuit race atmosphere
+    const tireTransforms = [];
+    for (let i = 0; i < track.samples.length - 1; i += 4) {
+      const sp = track.samples[i];
+      if (Math.abs(sp.curvature) < 0.014) continue;
+      const outSide = sp.curvature > 0 ? 1 : -1;
+      const lat = outSide * (hw + 1.35);
+      tireTransforms.push({
+        x: sp.pos.x + sp.right.x * lat,
+        z: sp.pos.z + sp.right.z * lat,
+        yaw: sp.yaw,
+        isRed: ((i / 4) | 0) % 2 === 0,
+      });
+    }
+    if (tireTransforms.length > 0) {
+      const tireGeo = new THREE.BoxGeometry(1.15, 1.35, 3.1);
+      const redTireInst = new THREE.InstancedMesh(
+        tireGeo,
+        new THREE.MeshStandardMaterial({ color: 0xef4444, roughness: 0.85 }),
+        tireTransforms.filter((t) => t.isRed).length,
+      );
+      const whiteTireInst = new THREE.InstancedMesh(
+        tireGeo,
+        new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.85 }),
+        tireTransforms.filter((t) => !t.isRed).length,
+      );
+      let ri = 0;
+      let wi = 0;
+      for (const t of tireTransforms) {
+        dummy.position.set(t.x, 0.68, t.z);
+        dummy.rotation.set(0, t.yaw, 0);
+        dummy.scale.set(1, 1, 1);
+        dummy.updateMatrix();
+        if (t.isRed) redTireInst.setMatrixAt(ri++, dummy.matrix);
+        else whiteTireInst.setMatrixAt(wi++, dummy.matrix);
+      }
+      group.add(redTireInst, whiteTireInst);
+    }
+  }
 
   // 9. Outer Boundary Wall & Red/White Tire Barrier Stacks (marks the huge 1010m x 650m perimeter!)
   const wallH = 3.2;
